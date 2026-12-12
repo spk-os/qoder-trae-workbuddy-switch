@@ -19,6 +19,16 @@ use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
+/// ★ Trae CN 上游**输出 token** 的服务端硬顶（实测值）。
+///
+/// - 这是上游对单次请求输出量的硬顶：到达即被服务端截断；
+/// - 上游 `done` / `turn_completion` 事件**不带** `finish_reason`（截断与自然完成
+///   都不带），结束帧上无法区分二者，只能用「输出量达到硬顶」推断截断；
+/// - 判定用 `>=` 而非 `==`，容忍上游对硬顶值做微调；
+/// - 误报代价：自然完成恰好 `>= 16000` 的请求会被标成 `length`，客户端会多续写
+///   一次，无害。
+pub(crate) const TRAE_OUTPUT_TOKEN_CAP: u64 = 16_000;
+
 /// 缓存观测的**三态**（issue #154 A03 / 决策 D8）。
 ///
 /// 上游在「没命中」与「没观测」两种情况下都可能给 `0`：
@@ -895,6 +905,18 @@ fn promote_tool_finish(finish: &str, has_calls: bool) -> String {
     finish.to_string()
 }
 
+/// ★ 上游输出顶格截断推断：结束原因为空或 `stop`、且输出量已达上游硬顶时改报 `length`。
+///
+/// 上游 `done` / `turn_completion` 不带 `finish_reason`（见 [`TRAE_OUTPUT_TOKEN_CAP`]），
+/// 截断与自然完成在 wire 上不可区分，只能按「输出量达到硬顶」推断。其余原因
+/// （`length` / `tool_calls` / `content_filter` 等）原样返回，不做改写。
+fn finish_with_cap_inference(finish: &str, completion_tokens: u64) -> String {
+    if (finish.is_empty() || finish == "stop") && completion_tokens >= TRAE_OUTPUT_TOKEN_CAP {
+        return "length".to_string();
+    }
+    finish.to_string()
+}
+
 /// 构造一个 OpenAI `chat.completion.chunk` 的 `data:` 行。
 fn chunk_line(
     chat_id: &str,
@@ -1392,6 +1414,11 @@ async fn emit(
             } else {
                 event.finish_reason.as_str()
             };
+            // ★ 顶格截断推断：上游不带 `finish_reason`，输出量已达硬顶时改报 `length`。
+            //   已知局限（不改）：`token_usage` 晚于结束标记到达时此处还看不到它，
+            //   流式结束帧已发出无法回溯，只能依赖 usage 通常先于 done 到达的实测顺序。
+            let completion_tokens = state.pending_usage.map_or(0, |usage| usage.completion);
+            let finish = finish_with_cap_inference(finish, completion_tokens);
             // ★ issue #172：上游固定报 `stop`，有工具调用时必须改口成 `tool_calls`。
             // ★ issue #154 B03：`length` + 调用残缺 ⇒ **丢弃**这些调用（不发坏调用），
             //   并把 `has_calls` 一并按「已丢弃」处理，否则 `finish_reason` 还会指向
@@ -1423,7 +1450,7 @@ async fn emit(
                 );
                 sender.send(Ok(Bytes::from(line))).await.map_err(|_| ())?;
             }
-            let finish = promote_tool_finish(finish, state.tools.has_calls() && !drop_truncated);
+            let finish = promote_tool_finish(&finish, state.tools.has_calls() && !drop_truncated);
             let line = chunk_line(chat_id, model, json!({}), &finish, state.pending_usage);
             sender.send(Ok(Bytes::from(line))).await.map_err(|_| ())?;
             sender
@@ -1498,6 +1525,25 @@ pub async fn aggregate(
     // ★ P2-6：原始请求体是否声明了可用工具；未声明则不把正文里的文本标签当调用。
     declares_tools: bool,
 ) -> (Option<Value>, Option<SoloFailure>, TokenUsage) {
+    aggregate_from_stream(
+        Box::pin(response.bytes_stream()),
+        chat_id,
+        model,
+        capture,
+        declares_tools,
+    )
+    .await
+}
+
+/// [`aggregate`] 的主体：吃上游字节流而非 `reqwest::Response`，便于测试直接喂事件。
+pub(crate) async fn aggregate_from_stream(
+    stream: UpstreamByteStream,
+    chat_id: &str,
+    model: &str,
+    capture: Option<&super::capture::Capture>,
+    // ★ P2-6：原始请求体是否声明了可用工具；未声明则不把正文里的文本标签当调用。
+    declares_tools: bool,
+) -> (Option<Value>, Option<SoloFailure>, TokenUsage) {
     let mut parser = SoloParser::new();
     let mut content = String::new();
     let mut reasoning = String::new();
@@ -1507,7 +1553,7 @@ pub async fn aggregate(
     let mut error: Option<SoloFailure> = None;
     // ★ issue #172：同一条调用会被拆到多帧 ⇒ 非流式也必须累加后再输出。
     let mut tools = ToolCallAccumulator::default();
-    let mut stream = response.bytes_stream();
+    let mut stream = stream;
 
     let consume = |event: SoloEvent,
                    content: &mut String,
@@ -1604,6 +1650,10 @@ pub async fn aggregate(
         }
         content = format!("{}{}", scanned.text, tail.text);
     }
+
+    // ★ 顶格截断推断：事件流已消费完，`usage.completion` 不再受 `token_usage` 与
+    //   `done` 到达顺序影响；上游不带 `finish_reason`，输出量达硬顶时改报 `length`。
+    let finish_reason = finish_with_cap_inference(&finish_reason, usage.completion);
 
     // ★ issue #154 B03：`length` 截断 ⇒ 丢弃残缺调用（截断本身是可解释的结束，
     //   不像「流在半路断掉」那样必须 502 —— 那条在流式路径由 `mark_truncated` 管）。
@@ -2915,5 +2965,364 @@ mod tests {
             joined.contains("<tool_call>"),
             "thought 正文应原样透传: {joined}"
         );
+    }
+
+    /// ★ 顶格截断推断的公共脚手架：跑一段 SOLO 流，返回所有下行行 + outcome。
+    async fn run_stream(raw: &'static str) -> (Vec<String>, StreamOutcome) {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut parser = SoloParser::new();
+        let mut outcome = StreamOutcome::default();
+        let mut state = StreamState::default();
+        for event in parser.feed(raw.as_bytes()) {
+            emit(
+                &event,
+                tx.clone(),
+                "chatcmpl-cap",
+                "m",
+                &mut state,
+                &mut outcome,
+                None,
+                crate::trae::pool::ClientPolicy::default(),
+            )
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        let mut lines = Vec::new();
+        while let Some(item) = rx.recv().await {
+            lines.push(String::from_utf8(item.unwrap().to_vec()).unwrap());
+        }
+        (lines, outcome)
+    }
+
+    /// done 不带 finish_reason + 输出恰达硬顶 ⇒ 结束帧改报 length（否则客户端把
+    /// 服务端截断当自然完成，不会提示续写）。
+    #[tokio::test]
+    async fn stream_done_without_reason_at_cap_reports_length() {
+        let raw = concat!(
+            "id:1\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":16000,\"total_tokens\":16005}\n\n",
+            "id:2\nevent:done\ndata:{}\n\n",
+        );
+        let (lines, _) = run_stream(raw).await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"length\"")),
+            "顶格截断必须报 length：{lines:?}"
+        );
+    }
+
+    /// 8304 tokens：远低于硬顶，正常收尾报 stop，不得误伤。
+    #[tokio::test]
+    async fn stream_done_without_reason_below_cap_keeps_stop() {
+        let raw = concat!(
+            "id:1\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":8304,\"total_tokens\":8309}\n\n",
+            "id:2\nevent:done\ndata:{}\n\n",
+        );
+        let (lines, _) = run_stream(raw).await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"stop\"")),
+            "未顶格不得改成 length：{lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"length\"")),
+            "未顶格不得报 length：{lines:?}"
+        );
+    }
+
+    /// turn_completion（空事件）同样不带原因，顶格也要报 length。
+    #[tokio::test]
+    async fn stream_turn_completion_at_cap_reports_length() {
+        let raw = concat!(
+            "id:1\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":16000,\"total_tokens\":16005}\n\n",
+            "id:2\nevent:turn_completion\ndata:{}\n\n",
+        );
+        let (lines, _) = run_stream(raw).await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"length\"")),
+            "turn_completion 顶格必须报 length：{lines:?}"
+        );
+    }
+
+    /// 显式原因不受推断改写：stop+顶格 → length；length（低于顶格）保持 length；
+    /// tool_calls / content_filter 顶格也原样。
+    #[tokio::test]
+    async fn stream_explicit_finish_reasons_follow_cap_rules() {
+        let usage_cap = r#"event:token_usage
+data:{"prompt_tokens":5,"completion_tokens":16000,"total_tokens":16005}
+
+"#;
+        let usage_low = r#"event:token_usage
+data:{"prompt_tokens":5,"completion_tokens":8304,"total_tokens":8309}
+
+"#;
+
+        // done 显式 stop + 16000 ⇒ length。
+        let (lines, _) = run_stream(Box::leak(
+            format!("id:1\n{usage_cap}id:2\nevent:done\ndata:{{\"finish_reason\":\"stop\"}}\n\n")
+                .into_boxed_str(),
+        ))
+        .await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"length\"")),
+            "显式 stop 顶格应改报 length：{lines:?}"
+        );
+
+        // done 显式 length + 8304 ⇒ 仍 length（不被改回 stop）。
+        let (lines, _) = run_stream(Box::leak(
+            format!("id:1\n{usage_low}id:2\nevent:done\ndata:{{\"finish_reason\":\"length\"}}\n\n")
+                .into_boxed_str(),
+        ))
+        .await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"length\"")),
+            "显式 length 不得被改回：{lines:?}"
+        );
+
+        // tool_calls / content_filter 顶格 ⇒ 原样。
+        let (lines, _) = run_stream(Box::leak(
+            format!(
+                "id:1\n{usage_cap}id:2\nevent:done\ndata:{{\"finish_reason\":\"tool_calls\"}}\n\n"
+            )
+            .into_boxed_str(),
+        ))
+        .await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"tool_calls\"")),
+            "tool_calls 不得被改写：{lines:?}"
+        );
+        let (lines, _) = run_stream(Box::leak(
+            format!(
+                "id:1\n{usage_cap}id:2\nevent:done\ndata:{{\"finish_reason\":\"content_filter\"}}\n\n"
+            )
+            .into_boxed_str(),
+        ))
+        .await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"content_filter\"")),
+            "content_filter 不得被改写：{lines:?}"
+        );
+    }
+
+    /// 边界：15999 → stop；16000 / 16001 → length（`>=` 判定）。
+    #[tokio::test]
+    async fn stream_cap_boundary_is_inclusive() {
+        for (tokens, expect) in [(15999u64, "stop"), (16000, "length"), (16001, "length")] {
+            let raw = format!(
+                concat!(
+                    "id:1\nevent:token_usage\ndata:{{\"prompt_tokens\":5,\"completion_tokens\":{tokens},\"total_tokens\":16006}}\n\n",
+                    "id:2\nevent:done\ndata:{{}}\n\n"
+                ),
+                tokens = tokens
+            );
+            let (lines, _) = run_stream(Box::leak(raw.into_boxed_str())).await;
+            let needle = format!("\"finish_reason\":\"{expect}\"");
+            assert!(
+                lines.iter().any(|line| line.contains(&needle)),
+                "tokens={tokens} 应报 {expect}：{lines:?}"
+            );
+        }
+    }
+
+    /// 全程没有 token_usage 事件：推断输入为 0，按 stop 收尾且不 panic。
+    #[tokio::test]
+    async fn stream_done_without_usage_reports_stop() {
+        let raw = "id:1\nevent:output\ndata:{\"response\":\"hi\"}\n\nid:2\nevent:done\ndata:{}\n\n";
+        let (lines, _) = run_stream(raw).await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"stop\"")),
+            "无 usage 时按 stop：{lines:?}"
+        );
+    }
+
+    /// bare_done（上游只发裸 `data: [DONE]`）同样走推断：顶格报 length。
+    #[tokio::test]
+    async fn stream_bare_done_at_cap_reports_length() {
+        let raw = concat!(
+            "id:1\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":16000,\"total_tokens\":16005}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (lines, _) = run_stream(raw).await;
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"length\"")),
+            "bare_done 顶格必须报 length：{lines:?}"
+        );
+    }
+
+    /// 顶格 + 残缺工具调用：调用被丢弃（不发坏 JSON 给客户端）且 finish_reason=length。
+    #[tokio::test]
+    async fn stream_cap_with_truncated_tool_calls_drops_them() {
+        let raw = concat!(
+            "id:1\nevent:output\ndata:{\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\"}}]}\n\n",
+            "id:2\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":16000,\"total_tokens\":16005}\n\n",
+            "id:3\nevent:done\ndata:{}\n\n",
+        );
+        let (lines, _) = run_stream(raw).await;
+        let joined = lines.join("");
+        assert!(
+            !joined.contains("\"tool_calls\""),
+            "截断推断下残缺调用必须丢弃：{joined}"
+        );
+        assert!(
+            joined.contains("\"finish_reason\":\"length\""),
+            "顶格必须报 length：{joined}"
+        );
+    }
+
+    /// ★ 顶格截断推断（非流式公共脚手架）：喂事件流字节给 `aggregate_from_stream`。
+    async fn run_aggregate(raw: &'static str) -> (Option<Value>, Option<SoloFailure>, TokenUsage) {
+        let stream = futures_util::stream::iter(vec![Ok(Bytes::from(raw))]);
+        aggregate_from_stream(Box::pin(stream), "chatcmpl-cap", "m", None, false).await
+    }
+
+    /// 非流式：done 无 finish_reason + 16000 ⇒ choices[0].finish_reason=length，
+    /// usage 原样透出。
+    #[tokio::test]
+    async fn aggregate_done_at_cap_reports_length() {
+        let raw = concat!(
+            "id:1\nevent:output\ndata:{\"response\":\"hi\"}\n\n",
+            "id:2\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":16000,\"total_tokens\":16005}\n\n",
+            "id:3\nevent:done\ndata:{}\n\n",
+        );
+        let (payload, error, usage) = run_aggregate(raw).await;
+        assert!(error.is_none());
+        let payload = payload.expect("顶格截断是可解释结束，必须产出响应体");
+        assert_eq!(payload["choices"][0]["finish_reason"], "length");
+        assert_eq!(usage.completion, 16000);
+        assert_eq!(payload["usage"]["completion_tokens"], 16000);
+    }
+
+    /// 非流式：8304 tokens ⇒ stop，不误伤。
+    #[tokio::test]
+    async fn aggregate_below_cap_keeps_stop() {
+        let raw = concat!(
+            "id:1\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":8304,\"total_tokens\":8309}\n\n",
+            "id:2\nevent:done\ndata:{}\n\n",
+        );
+        let (payload, error, _) = run_aggregate(raw).await;
+        assert!(error.is_none());
+        let payload = payload.unwrap();
+        assert_eq!(payload["choices"][0]["finish_reason"], "stop");
+    }
+
+    /// 非流式：turn_completion + 16000 ⇒ length。
+    #[tokio::test]
+    async fn aggregate_turn_completion_at_cap_reports_length() {
+        let raw = concat!(
+            "id:1\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":16000,\"total_tokens\":16005}\n\n",
+            "id:2\nevent:turn_completion\ndata:{}\n\n",
+        );
+        let (payload, error, _) = run_aggregate(raw).await;
+        assert!(error.is_none());
+        let payload = payload.unwrap();
+        assert_eq!(payload["choices"][0]["finish_reason"], "length");
+    }
+
+    /// 非流式：token_usage 晚于 done 到达仍能推断（消费顺序无关）。
+    #[tokio::test]
+    async fn aggregate_usage_after_done_still_reports_length() {
+        let raw = concat!(
+            "id:1\nevent:done\ndata:{}\n\n",
+            "id:2\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":16000,\"total_tokens\":16005}\n\n",
+        );
+        let (payload, error, _) = run_aggregate(raw).await;
+        assert!(error.is_none());
+        let payload = payload.unwrap();
+        assert_eq!(payload["choices"][0]["finish_reason"], "length");
+    }
+
+    /// ★ Anthropic 出口串联：流式 `emit` 产出的 OpenAI chunk 行喂给
+    /// `AnthropicSseStream`（`map_stop_reason` 既有映射），顶格 → `max_tokens`，
+    /// 8304 → `end_turn`。本改动只验证出口不被破坏，不改 `protocol/anthropic.rs`。
+    #[tokio::test]
+    async fn anthropic_exit_maps_cap_length_to_max_tokens() {
+        async fn anthropic_stop_reason(completion_tokens: u64) -> String {
+            let raw = format!(
+                concat!(
+                    "id:1\nevent:output\ndata:{{\"response\":\"hi\"}}\n\n",
+                    "id:2\nevent:token_usage\ndata:{{\"prompt_tokens\":5,\"completion_tokens\":{tokens},\"total_tokens\":{total}}}\n\n",
+                    "id:3\nevent:done\ndata:{{}}\n\n"
+                ),
+                tokens = completion_tokens,
+                total = completion_tokens + 5
+            );
+            let (lines, _) = run_stream(Box::leak(raw.into_boxed_str())).await;
+            // 流式下行行整体作为上游 chunk 喂给 Anthropic 出口转换流。
+            let chunks: Vec<Result<Bytes, std::io::Error>> = lines
+                .into_iter()
+                .map(|line| Ok(Bytes::from(line)))
+                .collect();
+            let stream = crate::protocol::anthropic::AnthropicSseStream::new(
+                futures_util::stream::iter(chunks),
+                "m".to_string(),
+            );
+            let events: Vec<Bytes> = stream.map(|item| item.unwrap()).collect().await;
+            let text = events
+                .iter()
+                .map(|chunk| String::from_utf8_lossy(chunk).to_string())
+                .collect::<String>();
+            let stop_reason = text
+                .lines()
+                .find_map(|line| {
+                    let payload = line.strip_prefix("data: ")?;
+                    let value: Value = serde_json::from_str(payload.trim()).ok()?;
+                    value
+                        .get("delta")?
+                        .get("stop_reason")?
+                        .as_str()
+                        .map(|reason| reason.to_string())
+                })
+                .expect("必须产出带 stop_reason 的 message_delta");
+            stop_reason
+        }
+
+        assert_eq!(
+            anthropic_stop_reason(16000).await,
+            "max_tokens",
+            "顶格 length 必须映射为 max_tokens"
+        );
+        assert_eq!(
+            anthropic_stop_reason(8304).await,
+            "end_turn",
+            "stop 必须映射为 end_turn"
+        );
+    }
+
+    /// ★ `finish_with_cap_inference` 真值表：
+    /// 空 / `stop` / `length` / `tool_calls` × 0 / 15999 / 16000 / 16001。
+    #[test]
+    fn finish_with_cap_inference_truth_table() {
+        for finish in ["", "stop", "length", "tool_calls"] {
+            for (tokens, at_cap) in [(0u64, false), (15999, false), (16000, true), (16001, true)] {
+                let result = finish_with_cap_inference(finish, tokens);
+                let expected = match (finish, at_cap) {
+                    ("", true) | ("stop", true) => "length",
+                    ("", false) => "",
+                    ("stop", false) => "stop",
+                    ("length", _) => "length",
+                    ("tool_calls", _) => "tool_calls",
+                    _ => unreachable!(),
+                };
+                assert_eq!(result, expected, "finish={finish:?} tokens={tokens}");
+            }
+        }
     }
 }
