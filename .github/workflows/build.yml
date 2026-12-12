@@ -273,6 +273,7 @@ jobs:
       # 这里提前把它变成一句明确的话 —— 要改的是**仓库 Settings → Secrets**，不是代码。
       # 只打印长度，绝不回显密钥内容。
       - name: Preflight - updater signing key
+        id: preflight
         # 四个 job 都要查：缺密钥时 `tauri build` 会在**打包阶段**统一失败，与平台无关。
         # 2026-09-22 本机实测（不加该变量、Windows/nsis）：安装包已完整打出来，
         # 紧接着签名器报
@@ -283,11 +284,29 @@ jobs:
         # `Build desktop app` 也在同一处挂掉（它跑了 7m25s，形状就是编完才死），
         # 而它的日志需要管理员权限才拿得到、注解里只有一句 exit code 1。
         # 密钥配好后本步骤是纯 no-op，不会给任何 job 引入新的失败。
+        #
+        # 为什么 tag 路径必须继续严格：tag 触发 = 正式发布，Release 资产必须带
+        # `.sig` 与 updater 清单，缺密钥却继续跑只会产出一套**发出去就无法自更新**
+        # 的安装包，所以照旧 `exit 1`，一个字不改。
+        # 为什么 dispatch 允许无签名：dispatch 只是手动出测试包，fork 没有
+        # `TAURI_SIGNING_PRIVATE_KEY` secret 时也应能拿到安装包 —— 沿用
+        # `scripts/package-windows.ps1` 的既有做法：临时关掉 `createUpdaterArtifacts`
+        # 只打本地安装包（见 `Build desktop app` 里的 `--config` 追加）。
+        # 为什么用 step output 而不是 env：`no_sign` 要在**同 job 的后续两个步骤**
+        # 里读（`Build desktop app` 的命令行拼接、`Generate updater manifest` 的
+        # `if:` 条件）。`if:` 里读不了本步骤 run 中 export 的 env 变量，只能走
+        # `steps.<id>.outputs.*`；run 体里也统一从同一来源读，避免两处口径不一。
         shell: bash
         env:
           KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ -z "$KEY" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::warning::本次为手动触发且未配置签名密钥 TAURI_SIGNING_PRIVATE_KEY：将关闭 createUpdaterArtifacts，只产出测试安装包，不产出 updater 清单与 .sig"
+              echo "no_sign=1" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             echo "::error::缺少 secret TAURI_SIGNING_PRIVATE_KEY：createUpdaterArtifacts=true 需要它才能产出 .sig（内容取本机 ~/.buddy-switch/buddy-switch-updater.key，配套 TAURI_SIGNING_PRIVATE_KEY_PASSWORD）"
             exit 1
           fi
@@ -363,7 +382,19 @@ jobs:
           BUNDLE_ROOT="target/${{ matrix.target }}/release/bundle"
           # cargo cache 会保留旧 NSIS/DMG/AppImage；不清理就会把旧产物带进 Release。
           rm -rf "$BUNDLE_ROOT"
-          npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          # dispatch 缺签名密钥时（见 `Preflight - updater signing key`），
+          # 沿用 `scripts/package-windows.ps1` 的既有做法：写一份只关
+          # `createUpdaterArtifacts` 的临时配置叠在 tauri.conf.json 之上，
+          # 让 `tauri build` 跳过签名环节，仍产出本地安装包。
+          # printf 写单行 JSON：无换行污染、无 BOM（Windows 下也不带），
+          # Tauri 的 `--config` 接受 JSON 字符串或文件路径，这里给文件路径。
+          if [ "${{ steps.preflight.outputs.no_sign }}" = "1" ]; then
+            printf '%s' '{"bundle":{"createUpdaterArtifacts":false}}' > "$RUNNER_TEMP/tauri-nosign.json"
+            EXTRA_CONFIG=(--config "$RUNNER_TEMP/tauri-nosign.json")
+          else
+            EXTRA_CONFIG=()
+          fi
+          npm run tauri -- build --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} "${EXTRA_CONFIG[@]}"
           echo "bundle after build:"
           find "$BUNDLE_ROOT" -type f | sort || true
           if [ "${{ matrix.bundles }}" = "nsis" ]; then
@@ -385,8 +416,10 @@ jobs:
             cp "BuddySwitch_${VER}_${{ matrix.update_arch }}.dmg" dist-bin/
           fi
 
+      # dispatch 缺签名密钥时没有 `.sig`，这一步的 `test -f "$ARCHIVE.sig"` 必挂，
+      # 整步跳过（`no_sign=1` 由 `Preflight - updater signing key` 写入）。
       - name: Generate updater manifest
-        if: matrix.update_arch != ''
+        if: matrix.update_arch != '' && steps.preflight.outputs.no_sign != '1'
         shell: bash
         env:
           UPDATE_OS: ${{ matrix.update_os }}
