@@ -47,6 +47,9 @@ export const en = {
   "trae.gateway.log.col.status": "Status",
   "trae.gateway.log.col.latency": "Latency",
   "trae.gateway.log.col.tokens": "Token",
+  /* Error detail entry for failed requests (warning icon in the status column): accessible name + fallback when `error` is empty. */
+  "trae.gateway.log.errorDetail": "View failure reason",
+  "trae.gateway.log.errorUnrecorded": "Failed (gateway did not record a reason)",
 
   // =====================================================================
   // gateway/trae-integration-guide.tsx —— integration guide

@@ -65,6 +65,9 @@ export const zh = {
   "trae.gateway.log.col.status": "状态",
   "trae.gateway.log.col.latency": "耗时",
   "trae.gateway.log.col.tokens": "Token",
+  /* 失败请求的错误详情入口（状态列的告警图标）：无障碍名 + `error` 为空时的兜底文案。 */
+  "trae.gateway.log.errorDetail": "查看失败原因",
+  "trae.gateway.log.errorUnrecorded": "失败（网关未记录原因）",
 
   // =====================================================================
   // gateway/trae-integration-guide.tsx —— 接入指引

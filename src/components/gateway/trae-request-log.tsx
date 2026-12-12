@@ -1,4 +1,4 @@
-import { Eraser, Loader2, RefreshCw, ScrollText } from "lucide-react";
+import { Eraser, Loader2, RefreshCw, ScrollText, TriangleAlert } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -27,6 +27,11 @@ function statusTone(status: number): string {
   if (status >= 200 && status < 300) return "text-success";
   if (status === 429) return "text-warning";
   return "text-destructive";
+}
+
+/** 是否失败请求：4xx/5xx，或后端已记了 `error` 全文（两者满足其一即算）。 */
+function isFailedEntry(entry: TraeGatewayLogEntry): boolean {
+  return entry.status >= 400 || (entry.error ?? "").trim() !== "";
 }
 
 /**
@@ -169,8 +174,31 @@ export function TraeRequestLog<T extends TraeGatewayLogEntry>({
                   >
                     {entry.model || "—"}
                   </td>
-                  <td className={cn("px-3 py-2 text-right font-mono text-xs", statusTone(entry.status))}>
-                    {entry.status}
+                  <td className="px-3 py-2 text-right font-mono text-xs">
+                    <span className={cn("inline-flex items-center justify-end gap-1", statusTone(entry.status))}>
+                      {entry.status}
+                      {isFailedEntry(entry) ? (
+                        /* 失败原因入口：原生 `title` 触屏 / 纯键盘读不到（同积分表头的先例），
+                           改用可聚焦 `button` + Tooltip —— hover 与 Tab+聚焦两种方式都能唤出。
+                           Provider 用 `App.tsx` 的全局 `TooltipProvider`（包住全部路由），
+                           行内不再叠一层。`error` 为空白但状态 4xx/5xx 时兜底提示
+                           「网关未记录原因」。 */
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              className="shrink-0 cursor-help text-warning focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                              aria-label={t("trae.gateway.log.errorDetail")}
+                            >
+                              <TriangleAlert className="size-3.5" aria-hidden="true" />
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent side="top" className="max-w-96 break-words text-left text-xs leading-relaxed">
+                            {entry.error || t("trae.gateway.log.errorUnrecorded")}
+                          </TooltipContent>
+                        </Tooltip>
+                      ) : null}
+                    </span>
                   </td>
                   <td className="px-3 py-2 text-right font-mono text-xs text-muted-foreground">
                     {entry.latencyMs}ms
