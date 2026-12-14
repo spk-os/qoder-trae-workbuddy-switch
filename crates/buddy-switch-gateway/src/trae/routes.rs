@@ -1153,19 +1153,34 @@ async fn stream_chat(
                 let task_key = key.cloned();
                 // ★ A03：会话键同样要进 spawn（'static），供后台结算回读按会话建基线。
                 let task_session_key = sticky_key.map(str::to_string);
+                // ★ 思考-only 截断救活（默认关）：整轮算一次 arm；救活时要**重发原请求体**
+                //（Bytes 克隆是引用计数，零拷贝）与**原始默认模型名**（default_model 与
+                // `model` 在入口可能不同，重发必须用同一份口径）。
+                let rescue_armed = super::thinking::rescue_armed_for(model);
+                let task_body = body.clone();
+                let task_default_model = default_model.to_string();
                 tokio::spawn(async move {
                     let _risk_permit = risk_permit;
                     let outcome = sse::stream_convert_from_parts(
                         prefix,
                         upstream_stream,
-                        tx,
+                        tx.clone(),
                         &task_chat_id,
                         &task_model,
                         capture.as_ref(),
                         policy,
                         declares_tools,
+                        rescue_armed,
                     )
                     .await;
+                    /* ★ DEF-4：非救活路径在 settle 之前显式释放发送端 —— 客户端 EOF
+                    时机与改造前等效（改造前转换一结束 tx 就被 drop，settle 的池写 /
+                    日志不再拖延响应收尾）。救活路径还要往这条流上写第二轮 ⇒ 发送端
+                    装 Option，救活分支 take 取回。 */
+                    let mut tx_opt = Some(tx);
+                    if !outcome.rescue_needed {
+                        tx_opt = None;
+                    }
                     if outcome.error.is_none() {
                         task_state
                             .remember_function_for(variant, &task_model, &task_active_fn)
@@ -1197,6 +1212,150 @@ async fn stream_chat(
                                 outcome.usage.total,
                                 buddy_switch_core::modules::config::now_ms(),
                             );
+                        }
+                    }
+
+                    /* ★ 思考-only 截断救活（默认关，见 `thinking` 模块头）。
+                    第一轮「正常结束」但 length + 无正文 + 有思考 ⇒ 用 light 档、
+                    **同一个账号**、**同一个函数**重发一次（最多救一次：第二轮
+                    `rescue_armed=false`，绝不再 arm）。不换号、不轮转 —— 救活是
+                    内容层面的兜底，不是失败转移。记账口径（DEF-6，与 §4.6 同步）：
+                    第一轮照常结算；救活成功轮独立结算；救活失败轮只打日志不结算。 */
+                    if outcome.rescue_needed {
+                        eprintln!(
+                            "[trae-gateway] 思考-only 截断救活触发：model={task_model} \
+                             第一轮 finish={}（length+无正文+有思考）⇒ 同账号 light 档重发",
+                            outcome.finish.as_deref().unwrap_or("?")
+                        );
+                        let tx = tx_opt.take().expect("救活分支必持有发送端");
+                        // 救活请求体：原体 + 顶层 `reasoning_effort=light` +
+                        // `model_info.reasoning_effort_level=light`（双写：
+                        // `effort` 注入开着时顶层显式档优先；关着时 model_info
+                        // 槽位仍在）。`model_info` 缺失就建一个。
+                        let rescue_body = match serde_json::from_slice::<Value>(&task_body) {
+                            Ok(mut value) => {
+                                if let Some(object) = value.as_object_mut() {
+                                    object.insert("reasoning_effort".into(), json!("light"));
+                                    let info = object
+                                        .entry("model_info".to_string())
+                                        .or_insert_with(|| json!({}));
+                                    if !info.is_object() {
+                                        /* ★ DEF-D：救活体是网关自建的请求，没有
+                                        「不覆盖客户端值」的顾虑 —— 脏 model_info
+                                        直接替换为空对象再写 light（原值无法合并，
+                                        留着就写不进档位）。 */
+                                        eprintln!(
+                                            "[trae-gateway] 思考-only 截断救活：\
+                                             model={task_model} model_info 非对象，\
+                                             替换为空对象后写 light"
+                                        );
+                                        *info = json!({});
+                                    }
+                                    info.as_object_mut()
+                                        .expect("新建 / 刚替换必为对象")
+                                        .insert("reasoning_effort_level".into(), json!("light"));
+                                }
+                                serde_json::to_vec(&value).unwrap_or_else(|_| task_body.to_vec())
+                            }
+                            // ★ DEF-B：解析失败不该发生（入口已解析过一次）—— 保险丝是
+                            // **不重发**：补第一轮 length 收尾退化形态后直接结束，
+                            // 绝不把没改过的原体再发一遍（必再撞同样的截断）。
+                            Err(_) => {
+                                eprintln!(
+                                    "[trae-gateway] 思考-only 截断救活中止：model={task_model} \
+                                     救活体构造失败，补发第一轮 length 收尾"
+                                );
+                                for line in sse::truncation_tail_lines(
+                                    &task_chat_id,
+                                    &task_model,
+                                    Some(outcome.usage).filter(|usage| usage.is_meaningful()),
+                                ) {
+                                    let _ = tx.send(Ok(Bytes::from(line))).await;
+                                }
+                                return;
+                            }
+                        };
+                        let rescue_started = Instant::now();
+                        match chat_once_for_account_with_function(
+                            &task_state,
+                            &account,
+                            variant,
+                            &task_default_model,
+                            &rescue_body,
+                            capture.as_ref(),
+                            Some(&task_active_fn),
+                        )
+                        .await
+                        {
+                            Ok(response) => {
+                                // ★ DEF-C：两条失败路径口径不对称是刻意的 ——
+                                // 救活 HTTP 失败轮（下方 Err 分支）**不 settle**：
+                                // 这是网关自发的兜底重试，不给账号写失败样本 / 冷却；
+                                // HTTP 成功但流内错误仍 settle（此处 `second.error`）：
+                                // 流内错误是账号 / 上游健康信号，沿用既有语义。
+                                //
+                                // 第二轮救活轮（arm=false）正常收尾 —— 结束帧 + [DONE]
+                                // 由转换收尾自己发，客户端的流在这里闭合。
+                                let second = sse::stream_convert_from_parts(
+                                    Vec::new(),
+                                    Box::pin(response.bytes_stream()),
+                                    tx,
+                                    &task_chat_id,
+                                    &task_model,
+                                    capture.as_ref(),
+                                    policy,
+                                    declares_tools,
+                                    false,
+                                )
+                                .await;
+                                eprintln!(
+                                    "[trae-gateway] 思考-only 截断救活结果：model={task_model} \
+                                     第二轮 finish={} total_tokens={}",
+                                    second.finish.as_deref().unwrap_or("?"),
+                                    second.usage.total
+                                );
+                                settle(
+                                    &task_state,
+                                    &account,
+                                    &task_model,
+                                    true,
+                                    rescue_started,
+                                    second.error,
+                                    second.usage,
+                                    endpoint,
+                                    variant,
+                                    task_key.as_ref().map(|actor| actor.key_id.as_str()),
+                                    task_key.as_ref().map(|actor| actor.scope),
+                                    task_session_key.as_deref(),
+                                )
+                                .await;
+                                if let Some(actor) = task_key.as_ref() {
+                                    if second.usage.is_meaningful() {
+                                        actor.record_tokens(
+                                            second.usage.total,
+                                            buddy_switch_core::modules::config::now_ms(),
+                                        );
+                                    }
+                                }
+                            }
+                            Err((status, message)) => {
+                                eprintln!(
+                                    "[trae-gateway] 思考-only 截断救活失败：model={task_model} \
+                                     status={status} 原因={}，补发第一轮 length 收尾",
+                                    preview(&message, 120)
+                                );
+                                // ★ DEF-C：救活 HTTP 失败轮**不 settle**（见 Ok 分支注释）。
+                                // 救活轮没送出任何字节 ⇒ 客户端还挂在第一轮流上：
+                                // 按「未开救活」的形态补第一轮收尾（length 结束帧 + [DONE]，
+                                // DEF-3：用量无意义时不带 usage 键，与既有路径字节同形）。
+                                for line in sse::truncation_tail_lines(
+                                    &task_chat_id,
+                                    &task_model,
+                                    Some(outcome.usage).filter(|usage| usage.is_meaningful()),
+                                ) {
+                                    let _ = tx.send(Ok(Bytes::from(line))).await;
+                                }
+                            }
                         }
                     }
                 });

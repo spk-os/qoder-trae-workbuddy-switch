@@ -950,6 +950,23 @@ fn done_line() -> &'static str {
     "data: [DONE]\n\n"
 }
 
+/// ★ 思考-only 救活失败时的第一轮收尾：`length` 结束帧 + `[DONE]` 两行（供 routes.rs 补发）。
+///
+/// 与 [`emit`] 收尾分支的普通路径逐字同形（空 delta、`finish_reason=length`、
+/// 带第一轮实测用量）——救活失败时客户端拿到的字节序列与未开启救活时完全一致。
+/// `usage` 传 `None`（或调用方对无意义用量过滤后为 `None`）⇒ 结束帧不带 usage 键，
+/// 同样与既有形态一致（`chunk_line` 对无意义用量本就不外发）。
+pub(crate) fn truncation_tail_lines(
+    chat_id: &str,
+    model: &str,
+    usage: Option<TokenUsage>,
+) -> Vec<String> {
+    vec![
+        chunk_line(chat_id, model, json!({}), "length", usage),
+        done_line().to_string(),
+    ]
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -966,6 +983,13 @@ pub struct StreamOutcome {
     pub usage: TokenUsage,
     /// 是否见过结束标记。
     pub saw_done: bool,
+    /// ★ 思考-only 截断救活：`true` = 结束帧与 `[DONE]` 已**扣住不发**，
+    /// 由 `routes.rs` 流式主路径用 light 档同账号重发一次（最多救一次）。
+    /// 扣发时用量照常落 [`StreamOutcome::usage`]。
+    pub rescue_needed: bool,
+    /// 本流最终对外发出的 `finish_reason`（正常收尾与救活扣发时都有值；断流 /
+    /// 流内错误时为 `None`）。仅供救活结果日志使用，**不参与任何行为分支**。
+    pub finish: Option<String>,
     /// ★ issue #129：**错误帧是否已经发出**。
     ///
     /// 上游显式发 `error` 事件时由 [`emit`] 置位；上游**断流**（`Err`）时没有事件可转，
@@ -995,6 +1019,19 @@ struct StreamState {
     /// 流开始时按「请求声明了 tools（`tools`/`functions` 非空且 `tool_choice` 非 `none`）
     /// 且模型/环境开关允许」计算；`false` 时正文原样透传，不做标签解析。
     text_tool_scan: bool,
+    /// ★ 思考-only 救活：本流是否见过**非空白**正文增量。
+    saw_content: bool,
+    /// ★ 思考-only 救活：本流是否见过**非空白**思考增量。
+    saw_reasoning: bool,
+    /// ★ 思考-only 救活：本流是否 arm 了救活（由 [`stream_convert_from_parts`] 按调用方
+    /// 传入置位；emit 据此在 done 分支扣发结束帧）。
+    rescue_armed: bool,
+    /// ★ 思考-only 救活（DEF-1）：本流是否已向客户端**发出**过完整 `tool_calls` 增量。
+    ///
+    /// 只在内联 flush 发出处置位 —— 不是 `tools.has_calls()`（后者把残缺未发出的
+    /// 调用也算上，那样的流仍应可救）。已发调用的流绝不能救：第二轮的调用 index
+    /// 从 0 重排，客户端会把两轮的 arguments 拼到同一个调用上拼坏。
+    sent_tool_calls: bool,
 }
 
 impl StreamState {
@@ -1168,6 +1205,8 @@ pub async fn stream_convert(
         capture,
         policy,
         declares_tools,
+        // 包装入口无人 arm 救活；arm 只发生在 routes.rs 流式主路径。
+        false,
     )
     .await
 }
@@ -1182,14 +1221,21 @@ pub async fn stream_convert_from_parts(
     capture: Option<&super::capture::Capture>,
     policy: super::pool::ClientPolicy,
     declares_tools: bool,
+    // ★ 思考-only 救活（默认 false）：`true` 时「length + 无正文 + 有思考」的结束帧
+    // 被扣住不发（`outcome.rescue_needed`），由 routes.rs 流式主路径用 light 档重发。
+    // 既有调用点（含测试）一律传 `false` 保持现状。
+    rescue_armed: bool,
 ) -> StreamOutcome {
     let mut parser = SoloParser::new();
     let mut outcome = StreamOutcome::default();
     let mut cache_pool_assigned: Option<bool> = None;
     // ★ issue #172 / #154：跨帧状态（用量、工具累加、思考去重、文本标签扫描）。
-    let mut state = StreamState::default();
-    // P2-6：两个条件同时成立才扫 —— 请求声明了 tools，且模型/环境开关允许。
-    state.text_tool_scan = text_tool_scan_with(declares_tools, model);
+    // P2-6：text_tool_scan ——「请求声明了 tools 且模型/环境开关允许」才扫正文标签。
+    let mut state = StreamState {
+        text_tool_scan: text_tool_scan_with(declares_tools, model),
+        rescue_armed,
+        ..Default::default()
+    };
     let mut stream = futures_util::stream::iter(prefix.into_iter().map(Ok)).chain(stream);
 
     while let Some(item) = stream.next().await {
@@ -1258,6 +1304,13 @@ pub async fn stream_convert_from_parts(
         {
             return outcome;
         }
+    }
+
+    /* ★ 思考-only 救活：结束帧被扣住 ⇒ 这里绝不能再补 502 / [DONE]
+    （那会让客户端在救活轮的正文之前先收到一次「正常结束」）。
+    收尾由 routes.rs 负责：救活轮正常发结束帧；救活失败时补发第一轮 length 收尾。 */
+    if outcome.rescue_needed {
+        return outcome;
     }
 
     /* ★ issue #154 B03：EOF 却没见过结束标记（`done` / `turn_completion`）——
@@ -1363,11 +1416,19 @@ async fn emit(
                 content.push_str(&event.response);
             }
             if !content.is_empty() {
+                // ★ 思考-only 救活：非空白正文增量置位（空白增量不算产出）。
+                if !content.trim().is_empty() {
+                    state.saw_content = true;
+                }
                 delta.insert("content".into(), json!(content));
             }
             // ★ issue #154 B05：思考按内容去重（累计重发只发新增后缀）。
             let reasoning = state.reasoning.take(&event.reasoning);
             if !reasoning.is_empty() {
+                // ★ 思考-only 救活：非空白思考增量置位。
+                if !reasoning.trim().is_empty() {
+                    state.saw_reasoning = true;
+                }
                 delta.insert("reasoning_content".into(), json!(reasoning));
             }
             if let Some(calls) = &event.tool_calls {
@@ -1377,6 +1438,9 @@ async fn emit(
             // ★ issue #154 B03：调用完整才放行（截断的压到收尾统一丢弃）。
             if state.last_call_complete() && !state.tool_pending.is_empty() {
                 let flush = Value::Array(std::mem::take(&mut state.tool_pending));
+                // ★ DEF-1：完整调用已「真实发出」给客户端 —— 置位，救活判定据此排除
+                // 这条流（第二轮 index 归零会把两轮 arguments 拼坏）。
+                state.sent_tool_calls = true;
                 delta.insert("tool_calls".into(), flush);
             }
             if delta.is_empty() {
@@ -1421,6 +1485,25 @@ async fn emit(
             //   流式结束帧已发出无法回溯，只能依赖 usage 通常先于 done 到达的实测顺序。
             let completion_tokens = state.pending_usage.map_or(0, |usage| usage.completion);
             let finish = finish_with_cap_inference(finish, completion_tokens);
+            /* ★ 思考-only 截断救活（默认关）：流「正常结束」但 finish=length、
+            全程只有思考没有正文 ⇒ 这条流对客户端毫无产出。arm 时**压住**结束帧
+            与 [DONE] 不发，置 `rescue_needed`，由 routes.rs 用 light 档同账号重发一次。
+            用量照常已落在 outcome（救活失败时按它补发第一轮 length 收尾）；
+            已有流内错误 ⇒ 走既有错误路径，不抢；
+            已向客户端发出完整 tool_calls ⇒ 绝不救（DEF-1：第二轮 index 归零拼坏 arguments）。 */
+            if state.rescue_armed
+                && outcome.error.is_none()
+                && super::thinking::is_thinking_only_truncation(
+                    &finish,
+                    state.saw_content,
+                    state.saw_reasoning,
+                    state.sent_tool_calls,
+                )
+            {
+                outcome.rescue_needed = true;
+                outcome.finish = Some(finish);
+                return Ok(());
+            }
             // ★ issue #172：上游固定报 `stop`，有工具调用时必须改口成 `tool_calls`。
             // ★ issue #154 B03：`length` + 调用残缺 ⇒ **丢弃**这些调用（不发坏调用），
             //   并把 `has_calls` 一并按「已丢弃」处理，否则 `finish_reason` 还会指向
@@ -1453,6 +1536,9 @@ async fn emit(
                 sender.send(Ok(Bytes::from(line))).await.map_err(|_| ())?;
             }
             let finish = promote_tool_finish(&finish, state.tools.has_calls() && !drop_truncated);
+            // ★ 思考-only 救活的结果日志要能读到「第二轮最终报了什么」⇒ 正常收尾也落值
+            //（只读镜像，不参与任何行为分支）。
+            outcome.finish = Some(finish.clone());
             let line = chunk_line(chat_id, model, json!({}), &finish, state.pending_usage);
             sender.send(Ok(Bytes::from(line))).await.map_err(|_| ())?;
             sender
@@ -3371,5 +3457,170 @@ data:{"prompt_tokens":5,"completion_tokens":8304,"total_tokens":8309}
                 assert_eq!(result, expected, "finish={finish:?} tokens={tokens}");
             }
         }
+    }
+
+    // ---- ★ 思考-only 截断救活（sse 侧）：arm 时扣发结束帧，不 arm 时行为逐字不变 ----
+
+    /// 公共脚手架（救活侧）：`rescue_armed` 由调用方控制，其余同 [`run_stream`]。
+    async fn run_stream_armed(raw: &str, rescue_armed: bool) -> (Vec<String>, StreamOutcome) {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut parser = SoloParser::new();
+        let mut outcome = StreamOutcome::default();
+        let mut state = StreamState {
+            rescue_armed,
+            ..Default::default()
+        };
+        for event in parser.feed(raw.as_bytes()) {
+            emit(
+                &event,
+                tx.clone(),
+                "chatcmpl-rescue",
+                "m",
+                &mut state,
+                &mut outcome,
+                None,
+                crate::trae::pool::ClientPolicy::default(),
+            )
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        let mut lines = Vec::new();
+        while let Some(item) = rx.recv().await {
+            lines.push(String::from_utf8(item.unwrap().to_vec()).unwrap());
+        }
+        (lines, outcome)
+    }
+
+    /// 思考-only 截断流（只有思考、无正文、顶格 length）在 arm 时：
+    /// 结束帧与 `[DONE]` 都扣住不发，`rescue_needed` 置位，用量照常落 outcome。
+    #[tokio::test]
+    async fn rescue_withholds_end_frames_on_thinking_only_truncation() {
+        let raw = concat!(
+            "id:1\nevent:delta\ndata:{\"delta\":{\"reasoning_content\":\"先想\"}}\n\n",
+            "id:2\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":16000,\"total_tokens\":16005}\n\n",
+            "id:3\nevent:done\ndata:{}\n\n",
+        );
+        let (lines, outcome) = run_stream_armed(raw, true).await;
+        assert_eq!(lines.len(), 1, "只发思考增量，结束帧被扣住：{lines:?}");
+        assert!(lines[0].contains("\"reasoning_content\":\"先想\""));
+        assert!(
+            !lines.iter().any(|line| line.contains("finish_reason")),
+            "结束帧不得发出：{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("[DONE]")),
+            "[DONE] 不得发出：{lines:?}"
+        );
+        assert!(outcome.rescue_needed);
+        assert_eq!(outcome.finish.as_deref(), Some("length"));
+        assert!(!outcome.saw_done);
+        assert_eq!(outcome.usage.total, 16005, "用量照常落 outcome");
+        assert!(outcome.error.is_none());
+    }
+
+    /// 未 arm（或默认关）时同一条流行为不变：思考增量 + length 结束帧 + `[DONE]`。
+    #[tokio::test]
+    async fn rescue_unarmed_stream_unchanged() {
+        let raw = concat!(
+            "id:1\nevent:delta\ndata:{\"delta\":{\"reasoning_content\":\"先想\"}}\n\n",
+            "id:2\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":16000,\"total_tokens\":16005}\n\n",
+            "id:3\nevent:done\ndata:{}\n\n",
+        );
+        let (lines, outcome) = run_stream_armed(raw, false).await;
+        assert_eq!(lines.len(), 3, "思考 + 结束帧 + [DONE]：{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"length\"")),
+            "结束帧照常发出：{lines:?}"
+        );
+        assert_eq!(lines[2], "data: [DONE]\n\n");
+        assert!(!outcome.rescue_needed);
+        assert!(outcome.saw_done);
+    }
+
+    /// arm 但有非空白正文 ⇒ 不是思考-only，不救：行为与未 arm 逐字一致。
+    #[tokio::test]
+    async fn rescue_not_triggered_when_content_present() {
+        let raw = concat!(
+            "id:1\nevent:delta\ndata:{\"delta\":{\"content\":\"正文\",\"reasoning_content\":\"先想\"}}\n\n",
+            "id:2\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":16000,\"total_tokens\":16005}\n\n",
+            "id:3\nevent:done\ndata:{}\n\n",
+        );
+        let (lines, outcome) = run_stream_armed(raw, true).await;
+        assert_eq!(lines.len(), 3, "正文 + 结束帧 + [DONE]：{lines:?}");
+        assert!(lines[0].contains("\"content\":\"正文\""));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("\"finish_reason\":\"length\"")));
+        assert_eq!(lines[2], "data: [DONE]\n\n");
+        assert!(!outcome.rescue_needed);
+        assert!(outcome.saw_done);
+    }
+
+    /// ★ DEF-1：arm 但**完整 tool_calls 已内联发出**（思考 + 完整调用 + 顶格 length、
+    /// 无正文）⇒ 绝不救 —— 第二轮的调用 index 从 0 重排，客户端会把两轮 arguments
+    /// 拼到同一个调用上。行为与未 arm 逐字一致（含既有逻辑：`length` 优先于
+    /// `promote_tool_finish`，不被改回 `tool_calls`）。
+    #[tokio::test]
+    async fn rescue_not_triggered_when_tool_calls_already_sent() {
+        let raw = concat!(
+            "id:1\nevent:delta\ndata:{\"delta\":{\"reasoning_content\":\"先想\"}}\n\n",
+            "id:2\nevent:output\ndata:{\"tool_calls\":[{\"id\":\"call_1\",\"function_call\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]}\n\n",
+            "id:3\nevent:token_usage\ndata:{\"prompt_tokens\":5,\"completion_tokens\":16000,\"total_tokens\":16005}\n\n",
+            "id:4\nevent:done\ndata:{}\n\n",
+        );
+        let (lines, outcome) = run_stream_armed(raw, true).await;
+        assert_eq!(
+            lines.len(),
+            4,
+            "思考 + 调用 + 结束帧 + [DONE]，一个不能扣：{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("\"tool_calls\"")),
+            "完整调用必须已发出：{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\"finish_reason\":\"length\"")),
+            "结束帧照常发出（既有逻辑：length 不被 promote 成 tool_calls）：{lines:?}"
+        );
+        assert_eq!(lines[3], "data: [DONE]\n\n");
+        assert!(!outcome.rescue_needed);
+        assert!(outcome.saw_done);
+    }
+
+    /// 救活失败时的第一轮收尾：`length` 结束帧 + `[DONE]` 两行（DEF-3：用量有意义才带
+    /// usage 字段；无意义时结束帧**不带** usage 键 —— 与未开救活路径字节同形）。
+    #[test]
+    fn truncation_tail_lines_shape() {
+        let usage = TokenUsage {
+            prompt: 5,
+            completion: 16000,
+            total: 16005,
+            reasoning: 0,
+            ..Default::default()
+        };
+        let lines = truncation_tail_lines("chatcmpl-x", "m", Some(usage));
+        assert_eq!(lines.len(), 2);
+        let parsed: Value =
+            serde_json::from_str(lines[0].trim_start_matches("data: ").trim()).unwrap();
+        assert_eq!(parsed["choices"][0]["finish_reason"], "length");
+        assert_eq!(parsed["usage"]["total_tokens"], 16005);
+        assert_eq!(lines[1], "data: [DONE]\n\n");
+
+        // None（第一轮没报用量）：结束帧不带 usage 键，其余形状不变。
+        let lines = truncation_tail_lines("chatcmpl-x", "m", None);
+        assert_eq!(lines.len(), 2);
+        let parsed: Value =
+            serde_json::from_str(lines[0].trim_start_matches("data: ").trim()).unwrap();
+        assert_eq!(parsed["choices"][0]["finish_reason"], "length");
+        assert!(
+            parsed.get("usage").is_none(),
+            "无用量不得写 0 样本：{parsed}"
+        );
+        assert_eq!(lines[1], "data: [DONE]\n\n");
     }
 }

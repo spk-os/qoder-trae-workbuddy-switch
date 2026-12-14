@@ -44,6 +44,8 @@ pub mod routes;
 pub mod sse;
 /// 文本形态工具调用标签的解析（issue #154 B03 第二批）。
 mod text_tools;
+/// 思考-only 截断救活与思考精简 system 约束（默认关，见模块头）。
+mod thinking;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};

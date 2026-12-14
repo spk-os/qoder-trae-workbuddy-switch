@@ -439,6 +439,15 @@ Trae 侧已补齐 `/v1/responses`（入站 Responses → chat、出站 chat SSE 
 - **按模型兜底默认档**：`BUDDY_SWITCH_TRAE_EFFORT_DEFAULT=model=level[,model=level…]`（如 `minimax-m4=high`）给「客户端没带任何档位」的请求按模型注入一个更安全的策略档；受上面同一总开关门禁，客户端显式档位永远优先，只在没带档位时兜底。策略档走纯强度序映射，不走条目默认档。
 - **为什么默认关**：上游收不收这个字段、收错了是忽略还是 `4001`，尚无实测。**先实测再开** —— 与图片转发的纪律同一条。映射规则见 `crates/buddy-switch-gateway/src/trae/effort.rs`：先在声明词表里精确命中，否则按强度序（`light`≈`low`、`extra_high`≈`xhigh`）取「不高于请求档的最高档」，全高于则退最低；认不出的取值一律不处理。
 
+### 4.6 思考-only 截断的救活与提示词约束（Trae 出口 · 默认全关）
+
+两个各自独立、默认关闭的机制（见 `crates/buddy-switch-gateway/src/trae/thinking.rs` 模块头），背景：部分模型在思考上把 `TRAE_OUTPUT_TOKEN_CAP` 吃满，流式响应「正常结束」（`finish_reason=length`）但正文为零、全是思考 —— 客户端拿到一条没有产出的截断流。
+
+- **救活重试**：`BUDDY_SWITCH_TRAE_THINKING_RESCUE=1`（`on` / `true` / `yes`）开启。流式主路径检测到「length + 无正文 + 有思考 + **未发出完整 tool_calls**」时，网关自动把**同一个请求**以 `light` 档、**同一个账号**重发一次（最多救一次，救活轮绝不再 arm）。不换号、不轮转；记账口径：第一轮照常结算；救活成功轮独立结算；救活失败轮（HTTP 失败 / 救活体构造失败）只打日志不结算 —— 网关自发的兜底重试不给账号写失败样本 / 冷却。救活失败时把第一轮的 `length` 结束帧 + `[DONE]` 补发给客户端，行为退化为未开启。
+- **救活模型列表**：`BUDDY_SWITCH_TRAE_THINKING_RESCUE_MODELS`（逗号分隔，大小写不敏感）。未设置时默认 `minimax-m4`；设成空串 / 全空段 ⇒ 等效关闭。列表里写了不支持 `light` 档的模型，救活轮只会再撞一次同样的截断 —— 网关不做清单校验。
+- **思考精简 system 约束**：`BUDDY_SWITCH_TRAE_THINKING_HINT=1` 开启后，对配置模型的请求在最后一条 system 消息末尾追加固定提示（「思考保持精简：快速确定方案，不反复复核已确定的要点，方案可行即开始输出正文。」）。纯 prompt 手段，只加不减、幂等。
+- **约束模型列表**：`BUDDY_SWITCH_TRAE_THINKING_HINT_MODELS`（口径同救活列表，未设置默认 `minimax-m4`）。两条机制都改变对外 wire 行为，而实际效果尚无真机样本 —— 与思考档位同一纪律：**先实测再开**。
+
 ---
 
 ## 5. 客户端接入配置例子

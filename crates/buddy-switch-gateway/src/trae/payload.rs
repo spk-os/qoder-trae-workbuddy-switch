@@ -1029,7 +1029,31 @@ pub fn prepare_llm_chat_body_for_function(
     后，这里按**该模型自己声明的档位**做一次映射，补 `model_info.reasoning_effort_level`。
     为什么默认关：上游收不收这个字段、收错了是忽略还是 `4001`，尚无实测 —— 见
     `crate::trae::effort` 模块头。 */
-    crate::trae::effort::inject_effort_level(object, variant, &model);
+    // ★ A2 诊断日志：注入前先记客户端是否显式带了顶层档位（决定 source 的口径），
+    // 注入返回实际生效档位时打一行 —— 排查「配了档位没生效」先看这行。
+    let explicit_effort = object
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some();
+    if let Some(level) = crate::trae::effort::inject_effort_level(object, variant, &model) {
+        eprintln!(
+            "[trae-gateway] effort 注入：model={model} level={level} source={}",
+            if explicit_effort {
+                "explicit"
+            } else {
+                "policy"
+            }
+        );
+    }
+
+    /* ★ 思考精简 system 约束（默认关，见 `thinking` 模块头）：对该配置模型的请求
+    在 system 末尾追加固定提示。必须在 effort 注入之后、序列化之前；幂等
+    （救活轮重入 prepare 时不会重复追加），只加不减。 */
+    if crate::trae::thinking::hint_armed_for(&model) {
+        crate::trae::thinking::append_thinking_hint(object);
+    }
 
     serde_json::to_vec(&body).unwrap_or_else(|_| src.to_vec())
 }
