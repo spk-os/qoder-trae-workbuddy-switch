@@ -436,6 +436,7 @@ Trae 侧已补齐 `/v1/responses`（入站 Responses → chat、出站 chat SSE 
 
 - **`/v1/models` 现在透出档位**：Trae 出口的每个模型条目多了 `thinking`（`supported` / `unsupported` / `unknown`）与 `reasoning_effort: { options, default }`。数据来自客户端清单里**该模型自己声明**的 `reasoning_effort_config.options`；没声明就**省略** `reasoning_effort` 键（写 `[]` 会被客户端读成「支持 0 个档位」）。`unknown` ≠ 不支持 —— 那是「这一版清单没下发」。
 - **出站默认不注入**：顶层 `reasoning_effort` 是 OpenAI 兼容客户端的写法，Trae 上游按未知字段忽略 ⇒「配了不生效」。`BUDDY_SWITCH_TRAE_REASONING_EFFORT=1`（`on` / `true` / `yes`）后才按模型声明的档位做一次映射，补 `model_info.reasoning_effort_level`（原生客户端的字段位置），顶层字段原样留着。
+- **按模型兜底默认档**：`BUDDY_SWITCH_TRAE_EFFORT_DEFAULT=model=level[,model=level…]`（如 `minimax-m4=high`）给「客户端没带任何档位」的请求按模型注入一个更安全的策略档；受上面同一总开关门禁，客户端显式档位永远优先，只在没带档位时兜底。策略档走纯强度序映射，不走条目默认档。
 - **为什么默认关**：上游收不收这个字段、收错了是忽略还是 `4001`，尚无实测。**先实测再开** —— 与图片转发的纪律同一条。映射规则见 `crates/buddy-switch-gateway/src/trae/effort.rs`：先在声明词表里精确命中，否则按强度序（`light`≈`low`、`extra_high`≈`xhigh`）取「不高于请求档的最高档」，全高于则退最低；认不出的取值一律不处理。
 
 ---

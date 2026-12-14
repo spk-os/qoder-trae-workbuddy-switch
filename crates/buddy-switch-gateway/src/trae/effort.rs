@@ -39,10 +39,41 @@
 //! 这些别名来自**实际观测到的取值**，不是一份规格文档 —— 新增取值时加一行即可，
 //! 认不出的取值一律返回 `None`（不处理），绝不当成 0 或最高档。
 //!
+//! ## 默认档注入（客户端没带档位时按模型兜底）
+//!
+//! 有的上游模型在客户端清单里声明 `default_level=extra_high`（最高档）。客户端**完全不提**
+//! 思考档时，上游就按这个最高默认档跑：思考把 16000 输出硬顶吃满，正文被挤成零。
+//! 这不是客户端「显式要求最高档」，只是没表态，所以网关可以替它挑一个更安全的档位
+//! （如 `high`，比默认 `extra_high` 降一档）。
+//!
+//! 配置格式（逗号分隔、`model=level`，模型名大小写不敏感；脏段一律忽略）：
+//!
+//! ```text
+//! BUDDY_SWITCH_TRAE_EFFORT_DEFAULT=minimax-m4=high,other-model=medium
+//! ```
+//!
+//! 作用域边界：策略键**只按模型名匹配**，不区分 variant / function —— 同名模型在所有
+//! 程序位 / 区域会一起吃同一条策略。
+//!
+//! 规则：
+//! - 受 [`injection_enabled`]（`BUDDY_SWITCH_TRAE_REASONING_EFFORT`）总开关门禁 ——
+//!   默认档注入也是「往上游送 `reasoning_effort_level`」，同一条未知风险；
+//! - **客户端显式值永远优先**：顶层 `reasoning_effort` 走既有映射路径不受影响；
+//!   客户端自己塞了 `model_info.reasoning_effort_level` 时策略**不覆盖**（只做加法，
+//!   值为 `null` 除外 —— 那是 SDK 常见的「字段占位序列化」，视为没塞）；
+//! - **「没表态」统一口径**：顶层 `reasoning_effort` 缺失 / `null` / 非字符串 /
+//!   空白字符串都算没表态，走策略分支（此前空白字符串会被映射内核判空后静默不注入，
+//!   现在配了策略就注入 —— 这是刻意统一）；
+//! - 策略档走 [`map_effort`] 的**纯强度序**，而不是 [`map_effort_for_entry`]：
+//!   后者会把 `medium` 映射回「条目声明的默认档」，对 `default_level=extra_high` 的模型
+//!   就是原样回到 `extra_high` —— 恰好是这条机制要避开的坑。策略档表达的是「请求强度」，
+//!   按强度序落到该模型实际支持的低档才是本意。
+//!
 //! ## 开启后的成本
 //!
-//! 每个带顶层 `reasoning_effort` 的请求会读一次客户端清单（`state.vscdb`），与
-//! `/v1/models` 的成本同级。只在这条开关打开时才发生 —— 默认关时零额外 IO。
+//! 开关打开后，只有**带显式档位**或**配了策略**的请求才会读一次客户端清单
+//! （`state.vscdb`），与 `/v1/models` 的成本同级；两者都没有的请求在入口处短路、
+//! 零额外 IO。开关默认关时同样零额外 IO。
 
 use serde_json::{Map, Value};
 
@@ -51,6 +82,43 @@ use buddy_switch_core::modules::trae::variant::TraeVariant;
 
 /// 打开注入的环境变量（默认关，理由见模块头）。
 pub const ENV_INJECT: &str = "BUDDY_SWITCH_TRAE_REASONING_EFFORT";
+
+/// 按模型配置的默认思考档：`model=level[,model=level…]`（见模块头「默认档注入」）。
+///
+/// 只在 [`injection_enabled`] 打开时才生效，且客户端没带任何档位时才由网关兜底。
+pub const ENV_DEFAULT_EFFORT: &str = "BUDDY_SWITCH_TRAE_EFFORT_DEFAULT";
+
+/// 解析 `model=level[,model=level…]` 文本，返回给定模型的策略档（纯内核，可单测）。
+///
+/// 规则（见模块头）：逐段 `trim`；`=` 缺失、模型名空、档位值空 ⇒ **忽略该段**
+/// （不猜、不报错）；模型名大小写不敏感；重复模型名取**第一个**。原样返回档位文本，
+/// 不做词表校验 —— 认不出的档位由 [`map_effort`] 在映射阶段返回 `None`。
+pub fn parse_default_effort(raw: &str, model: &str) -> Option<String> {
+    let model_trimmed = model.trim();
+    if model_trimmed.is_empty() {
+        return None;
+    }
+    for segment in raw.split(',') {
+        let Some((name, level)) = segment.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let level = level.trim();
+        if name.is_empty() || level.is_empty() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case(model_trimmed) {
+            return Some(level.to_string());
+        }
+    }
+    None
+}
+
+/// 读 [`ENV_DEFAULT_EFFORT`] 并取出该模型的策略档；未配置或未命中 ⇒ `None`。
+pub fn default_effort_for(model: &str) -> Option<String> {
+    let raw = std::env::var(ENV_DEFAULT_EFFORT).ok()?;
+    parse_default_effort(&raw, model)
+}
 
 /// 是否把档位上送给上游。
 ///
@@ -215,6 +283,19 @@ pub fn declared_efforts(variant: TraeVariant, model: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 客户端在顶层**显式表态**的档位名（已 `trim`）。
+///
+/// 「没表态」的统一口径（模块头）：缺失 / `null` / 非字符串 / 空白字符串一律视为没表态
+/// ⇒ 走默认档策略分支。此前空白字符串会被映射内核判空后静默不注入；统一后配了策略
+/// 就会注入策略档 —— 这是刻意对齐（`null` 与 `""` 都是客户端「有这个字段但没填」）。
+fn explicit_toplevel_effort(object: &Map<String, Value>) -> Option<&str> {
+    object
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 /// 按开关把档位注入请求体（**只加不减**）。
 ///
 /// 返回实际注入的档位（未注入时为 `None`），供调用方打一行诊断日志。
@@ -230,9 +311,21 @@ pub fn inject_effort_level(
     if !injection_enabled() {
         return None;
     }
+    // 先取策略档（只读 env）：客户端没显式档位、也没配策略 ⇒ 不可能注入，
+    // 直接短路**不读 `state.vscdb`**（零 IO）。顺序刻意放在清单读取之前。
+    let policy_effort = default_effort_for(model);
+    if explicit_toplevel_effort(object).is_none() && policy_effort.is_none() {
+        return None;
+    }
     // 按条目取本程序位声明的档位与默认档（issue #154 C02：medium 按条目默认档映射）。
     let (declared, default_effort) = declared_effort_entry(variant, model)?;
-    inject_effort_level_with_entry(object, &declared, default_effort.as_deref(), true)
+    inject_effort_level_with_policy(
+        object,
+        &declared,
+        default_effort.as_deref(),
+        policy_effort.as_deref(),
+        true,
+    )
 }
 
 /// [`inject_effort_level`] 的纯函数内核（`enabled` 显式传入 ⇒ 可单测）。
@@ -253,11 +346,59 @@ pub fn inject_effort_level_with_entry(
     default_effort: Option<&str>,
     enabled: bool,
 ) -> Option<String> {
+    inject_effort_level_with_policy(object, declared, default_effort, None, enabled)
+}
+
+/// 带「策略默认档」的注入内核。
+///
+/// 参数与既有内核的区别：
+/// - `entry_default`：条目**声明的**默认档，参与 [`map_effort_for_entry`] 的 medium 映射
+///   （issue #154 C02 语义原样保留）；
+/// - `policy_effort`：网关按模型配置的**兜底策略档**（[`ENV_DEFAULT_EFFORT`]），只在客户端
+///   完全没带档位时使用。
+///
+/// 决策顺序：
+/// 1. `!enabled` ⇒ `None`；
+/// 2. 顶层 `reasoning_effort` **显式表态**（字符串且 `trim` 后非空）⇒ 走既有
+///    [`map_effort_for_entry`] 路径（客户端显式优先）；缺失 / `null` / 非字符串 /
+///    空白字符串都算没表态（与模块头同一口径），往下走策略分支；
+/// 3. 没表态、`policy_effort` 有值、但客户端已在 `model_info.reasoning_effort_level`
+///    塞了**非 null** 的值 ⇒ `None`（客户端显式值不被策略覆盖，只做加法；`null` 视为
+///    没塞，见下）；
+/// 4. 没表态、`policy_effort` 有值、`model_info` 里没这个键 → 用 [`map_effort`] 的
+///    **纯强度序**把策略映射到声明档后注入。★刻意不用 `map_effort_for_entry`：
+///    后者会把 `medium` 映射回条目默认档，对 `default_level=extra_high` 的模型就是
+///    `extra_high` —— 正是默认档注入要避开的满档思考坑；
+/// 5. `policy_effort` 为 `None` ⇒ `None`（现状不变）。
+pub fn inject_effort_level_with_policy(
+    object: &mut Map<String, Value>,
+    declared: &[String],
+    entry_default: Option<&str>,
+    policy_effort: Option<&str>,
+    enabled: bool,
+) -> Option<String> {
     if !enabled {
         return None;
     }
-    let requested = object.get("reasoning_effort").and_then(Value::as_str)?;
-    let chosen = map_effort_for_entry(requested, declared, default_effort)?;
+    let chosen = if let Some(requested) = explicit_toplevel_effort(object) {
+        // 客户端显式带了顶层档位 ⇒ 既有路径，逐字不变。
+        map_effort_for_entry(requested, declared, entry_default)?
+    } else {
+        let policy_effort = policy_effort?;
+        // 客户端已显式塞了档位 ⇒ 策略只加不减，不覆盖。
+        // `null` 例外：它是 SDK 常见的「字段占位序列化」（`"reasoning_effort_level": null`），
+        // 等于没填，策略可注入；非 null（任何类型）一律视为已塞 —— 脏值不覆盖，
+        // 宁可不动也不能把客户端传的东西改成猜的档位。
+        let already_set = object
+            .get("model_info")
+            .and_then(Value::as_object)
+            .and_then(|info| info.get("reasoning_effort_level"))
+            .is_some_and(|value| !value.is_null());
+        if already_set {
+            return None;
+        }
+        map_effort(policy_effort, declared)?
+    };
 
     let slot = object
         .entry("model_info")
@@ -622,6 +763,259 @@ mod tests {
         // 默认关：环境变量未设置时不得改写任何请求体（这是本模块最重要的行为）。
         if std::env::var(ENV_INJECT).is_err() {
             assert!(!injection_enabled());
+        }
+    }
+
+    // ---- 默认档注入（BUDDY_SWITCH_TRAE_EFFORT_DEFAULT） ----
+
+    fn object_of(value: serde_json::Value) -> Map<String, Value> {
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// 开关关 + 配了策略 ⇒ 一个字节都不改。
+    #[test]
+    fn policy_respects_disabled_switch() {
+        let mut object = object_of(serde_json::json!({ "model": "minimax-m4" }));
+        let options = declared(&["light", "high", "extra_high"]);
+        assert_eq!(
+            inject_effort_level_with_policy(
+                &mut object,
+                &options,
+                Some("extra_high"),
+                Some("light"),
+                false
+            ),
+            None
+        );
+        assert!(object.get("model_info").is_none());
+    }
+
+    /// 开关开但没配策略、客户端也没带档位 ⇒ 不注入（改造前行为不变）。
+    #[test]
+    fn no_policy_and_no_client_effort_is_noop() {
+        let mut object = object_of(serde_json::json!({ "model": "minimax-m4" }));
+        let options = declared(&["light", "high", "extra_high"]);
+        assert_eq!(
+            inject_effort_level_with_policy(&mut object, &options, Some("extra_high"), None, true),
+            None
+        );
+        assert!(object.get("model_info").is_none());
+    }
+
+    /// 客户端静默 + 策略 light ⇒ 注入声明的 light。
+    #[test]
+    fn policy_light_injected_when_client_silent() {
+        let mut object = object_of(serde_json::json!({ "model": "minimax-m4" }));
+        let options = declared(&["light", "high", "extra_high"]);
+        let chosen = inject_effort_level_with_policy(
+            &mut object,
+            &options,
+            Some("extra_high"),
+            Some("light"),
+            true,
+        );
+        assert_eq!(chosen.as_deref(), Some("light"));
+        assert_eq!(object["model_info"]["reasoning_effort_level"], "light");
+    }
+
+    /// 策略 low（light 的别名）⇒ 按强度序落到声明的 light。
+    #[test]
+    fn policy_low_alias_maps_to_declared_light() {
+        let mut object = object_of(serde_json::json!({ "model": "minimax-m4" }));
+        let options = declared(&["light", "high", "extra_high"]);
+        let chosen = inject_effort_level_with_policy(
+            &mut object,
+            &options,
+            Some("extra_high"),
+            Some("low"),
+            true,
+        );
+        assert_eq!(chosen.as_deref(), Some("light"));
+    }
+
+    /// ★ 钉死坑位：策略 medium 按纯强度序落到 light，**不是**条目默认档 extra_high。
+    #[test]
+    fn policy_medium_stays_low_via_strength_order() {
+        let mut object = object_of(serde_json::json!({ "model": "minimax-m4" }));
+        let options = declared(&["light", "high", "extra_high"]);
+        let chosen = inject_effort_level_with_policy(
+            &mut object,
+            &options,
+            Some("extra_high"),
+            Some("medium"),
+            true,
+        );
+        assert_eq!(chosen.as_deref(), Some("light"));
+        assert_eq!(object["model_info"]["reasoning_effort_level"], "light");
+    }
+
+    /// 客户端带顶层 reasoning_effort=high + 策略 light ⇒ 客户端优先，注入 high。
+    #[test]
+    fn explicit_toplevel_effort_beats_policy() {
+        let mut object = object_of(serde_json::json!({ "reasoning_effort": "high" }));
+        let options = declared(&["light", "high", "extra_high"]);
+        let chosen = inject_effort_level_with_policy(
+            &mut object,
+            &options,
+            Some("extra_high"),
+            Some("light"),
+            true,
+        );
+        assert_eq!(chosen.as_deref(), Some("high"));
+        assert_eq!(object["model_info"]["reasoning_effort_level"], "high");
+    }
+
+    /// 客户端已塞 model_info.reasoning_effort_level ⇒ 策略不覆盖，原值保留。
+    #[test]
+    fn client_model_info_effort_not_overwritten_by_policy() {
+        let mut object = object_of(serde_json::json!({
+            "model_info": { "reasoning_effort_level": "high" }
+        }));
+        let options = declared(&["light", "high", "extra_high"]);
+        assert_eq!(
+            inject_effort_level_with_policy(
+                &mut object,
+                &options,
+                Some("extra_high"),
+                Some("light"),
+                true
+            ),
+            None
+        );
+        assert_eq!(object["model_info"]["reasoning_effort_level"], "high");
+    }
+
+    /// 声明为空 / 策略档认不出 ⇒ 不注入。
+    #[test]
+    fn policy_without_declaration_or_unknown_level_is_noop() {
+        let mut no_declared = object_of(serde_json::json!({ "model": "minimax-m4" }));
+        assert_eq!(
+            inject_effort_level_with_policy(&mut no_declared, &[], None, Some("light"), true),
+            None
+        );
+        assert!(no_declared.get("model_info").is_none());
+
+        let mut unknown = object_of(serde_json::json!({ "model": "minimax-m4" }));
+        let options = declared(&["light", "high", "extra_high"]);
+        assert_eq!(
+            inject_effort_level_with_policy(&mut unknown, &options, None, Some("turbo"), true),
+            None
+        );
+        assert!(unknown.get("model_info").is_none());
+    }
+
+    /// env 解析：大小写不敏感、脏段忽略、重复取第一个、未命中/空串 ⇒ None。
+    #[test]
+    fn parse_default_effort_handles_dirty_input() {
+        let raw = " Minimax-M4 = light , broken-segment, =high, minimax-m4=high, other=medium";
+        assert_eq!(
+            parse_default_effort(raw, "minimax-m4").as_deref(),
+            Some("light"),
+            "大小写不敏感命中且重复取第一个"
+        );
+        assert_eq!(
+            parse_default_effort("a=light,,b=,=x, c = medium ", "b"),
+            None
+        );
+        assert_eq!(parse_default_effort("a=light", "b"), None);
+        assert_eq!(parse_default_effort("", "a"), None);
+        assert_eq!(parse_default_effort("a=light", ""), None);
+    }
+
+    /// ★ 钉死 C02 语义：客户端显式 medium + 条目默认 extra_high + 策略 light ⇒
+    /// 注入 **extra_high**（既有路径走 `map_effort_for_entry`）。
+    /// 若哪天把策略分支的 `map_effort` 换成 `map_effort_for_entry` 泄露到显式分支，
+    /// 或反过来让策略抢了显式档，这个断言会立刻失败。
+    #[test]
+    fn explicit_medium_still_uses_entry_default_not_policy() {
+        let mut object = object_of(serde_json::json!({ "reasoning_effort": "medium" }));
+        let options = declared(&["light", "high", "extra_high"]);
+        let chosen = inject_effort_level_with_policy(
+            &mut object,
+            &options,
+            Some("extra_high"),
+            Some("light"),
+            true,
+        );
+        assert_eq!(chosen.as_deref(), Some("extra_high"));
+        assert_eq!(object["model_info"]["reasoning_effort_level"], "extra_high");
+    }
+
+    /// ★ `model_info` 被客户端塞成非对象（脏数据）⇒ 不注入，且原值一字节不动
+    /// （不能把它替换成对象，也不能猜该放哪）。
+    #[test]
+    fn dirty_model_info_is_left_untouched() {
+        let mut object = object_of(serde_json::json!({ "model_info": "dirty" }));
+        let options = declared(&["light", "high", "extra_high"]);
+        assert_eq!(
+            inject_effort_level_with_policy(
+                &mut object,
+                &options,
+                Some("extra_high"),
+                Some("light"),
+                true
+            ),
+            None
+        );
+        assert_eq!(object["model_info"], "dirty", "脏值必须原样保留");
+        assert_eq!(object.len(), 1, "不得新增顶层键");
+    }
+
+    /// ★ `model_info.reasoning_effort_level` 是 JSON `null` ⇒ 视为**没塞**，
+    /// 策略照常注入（null 是 SDK 常见的字段占位序列化）。
+    #[test]
+    fn null_model_info_effort_is_treated_as_unset() {
+        let mut object = object_of(serde_json::json!({
+            "model_info": { "reasoning_effort_level": null, "keep_me": true }
+        }));
+        let options = declared(&["light", "high", "extra_high"]);
+        let chosen = inject_effort_level_with_policy(
+            &mut object,
+            &options,
+            Some("extra_high"),
+            Some("light"),
+            true,
+        );
+        assert_eq!(chosen.as_deref(), Some("light"));
+        assert_eq!(object["model_info"]["reasoning_effort_level"], "light");
+        assert_eq!(object["model_info"]["keep_me"], true, "其它子键不得被冲掉");
+    }
+
+    /// ★ 顶层「没表态」统一口径：`null` / `""` / `"  "` / `123`（非字符串）都视为没表态，
+    /// 配了策略 ⇒ 三种（四种）都注入策略档（此前空字符串会被判空后静默不注入）。
+    #[test]
+    fn non_committal_toplevel_effort_falls_back_to_policy() {
+        let options = declared(&["light", "high", "extra_high"]);
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("   "),
+            serde_json::json!(123),
+        ] {
+            let mut object = object_of(serde_json::json!({ "reasoning_effort": value }));
+            let chosen = inject_effort_level_with_policy(
+                &mut object,
+                &options,
+                Some("extra_high"),
+                Some("light"),
+                true,
+            );
+            assert_eq!(
+                chosen.as_deref(),
+                Some("light"),
+                "顶层 {value:?} 视为没表态，应注入策略档"
+            );
+            // 顶层原值原样保留（只做加法）。
+            assert_eq!(object["reasoning_effort"], value);
+        }
+    }
+
+    /// ★ env 未配置时 [`default_effort_for`] 必须返回 `None`（兜底不触发）。
+    /// 仿 `injection_is_off_by_default` 写法：先确认 env 未设置再断言，避免并行 env 竞争。
+    #[test]
+    fn default_effort_for_is_none_when_env_unset() {
+        if std::env::var(ENV_DEFAULT_EFFORT).is_err() {
+            assert!(default_effort_for("x").is_none());
         }
     }
 }
