@@ -18,6 +18,14 @@ const DOUBAO_DETAIL: &str = "https://www.doubao.com/alice/ug/campaign/v3/detail/
 /// 豆包凭据被拒（HTTP 401/403/302 或业务码 710012001）时的统一文案。
 /// `is_credential_rejected` 靠其中「登录凭据已失效」子串识别，决定**不落库**。
 const DOUBAO_CREDENTIAL_INVALID_MESSAGE: &str = "豆包登录凭据已失效，请重新添加 Cookie";
+/// 旧版「从本机客户端导入」写死的账号名。**只有恰好等于它的账号**才会被上游用户名
+/// 替换（见 [`is_doubao_placeholder_name`]）：用户自己改过的名字一律不动。
+pub const DOUBAO_LOCAL_PLACEHOLDER: &str = "豆包（本机客户端）";
+/// 旧版「网页登录」写死的账号名，回填口径同上。
+pub const DOUBAO_WEB_PLACEHOLDER: &str = "豆包（网页登录）";
+/// 豆包账号资料的 SSR 页面：会话有效时，首屏 HTML 内联的 `window._ROUTER_DATA`
+/// 里带着当前登录账号的 `name` / `screen_name` / 脱敏手机号。
+const DOUBAO_CHAT_URL: &str = "https://www.doubao.com/chat/";
 const LOOMY_RECORDS: &str =
     "https://loomyad.xunfei.cn/api/v1/points/records?pageNo=1&pageSize=1&recordType=all";
 const RACCOON_BALANCE: &str = "https://xiaohuanxiong.com/api/web/points/v1/balance";
@@ -41,6 +49,86 @@ pub(crate) struct Account {
     pub(crate) updated_at: Option<i64>,
     #[serde(default)]
     pub(crate) last_error: Option<String>,
+
+    // ---- 账号治理（对齐 magpie-doubao-egg 的账号状态机） ----
+    /// 是否参与网关选号 / 自动签到。旧数据没有该字段 ⇒ 默认 `true`，
+    /// 不能因为升级把用户已有账号静默停用。
+    #[serde(default = "default_enabled")]
+    pub(crate) enabled: bool,
+    /// `ready` / `needs_login` / `needs_verification` / `rate_limited`。
+    /// 空串（旧数据）等价于 `ready`。
+    #[serde(default)]
+    pub(crate) state: String,
+    /// 最近一次上游业务码（如 710022004 人工验证、710012001 登录失效）。
+    #[serde(default)]
+    pub(crate) upstream_code: Option<i64>,
+    /// 最近一次失败时刻（毫秒）。`rate_limited` 用它做短冷却。
+    #[serde(default)]
+    pub(crate) failure_at: Option<i64>,
+    /// 上游返回的 request id，便于用户带着它去找官方客服。
+    #[serde(default)]
+    pub(crate) last_request_id: Option<String>,
+    /// 用户点过「我已人工验证」：允许账号**单次**试跑，成功后自动恢复 `ready`。
+    #[serde(default)]
+    pub(crate) verification_restored: bool,
+    /// 该账号是否参与每日自动签到（默认关：签到会替用户去领东西，必须显式打开）。
+    #[serde(default)]
+    pub(crate) auto_checkin: bool,
+    /// 软删除时刻（毫秒）。`None` = 活跃账号；`Some` = 在回收站里，
+    /// 不参与列表 / 网关 / 刷新 / 导出，只能恢复或彻底删除。
+    #[serde(default)]
+    pub(crate) deleted_at: Option<i64>,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// 回收站保留 30 天（与 WorkBuddy 账号回收站同口径）。
+const TRASH_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// 清掉超过保留期的软删除账号。返回是否发生了删除（调用方决定是否写盘）。
+fn purge_expired_trash(store: &mut Store) -> bool {
+    let cutoff = Utc::now().timestamp_millis() - TRASH_RETENTION_MS;
+    let before = store.accounts.len();
+    store
+        .accounts
+        .retain(|account| account.deleted_at.is_none_or(|at| at >= cutoff));
+    before != store.accounts.len()
+}
+
+impl Account {
+    /// 状态归一化：旧数据的空串按 `ready` 处理。
+    pub(crate) fn normalized_state(&self) -> &str {
+        if self.state.is_empty() {
+            "ready"
+        } else {
+            self.state.as_str()
+        }
+    }
+}
+
+/// 限流账号的短冷却：5 分钟。与「人工验证」不同，限流会自己恢复。
+pub const RATE_LIMIT_COOLDOWN_MS: i64 = 5 * 60 * 1000;
+
+/// 某个账号当前是否可被网关选中（供 gateway crate 使用）。
+///
+/// - 用户手动停用 ⇒ 永不选；
+/// - 登录失效 / 待人工验证 ⇒ 选它只会再撞一次同一堵墙（且豆包会把整个账号
+///   标成待验证），必须等用户处理；
+/// - 限流 ⇒ 冷却 5 分钟，超时自动放行。
+pub fn gateway_account_routable(account: &GatewayAccount, now_ms: i64) -> bool {
+    if !account.enabled {
+        return false;
+    }
+    match account.state.as_str() {
+        "needs_login" => false,
+        "needs_verification" => account.verification_restored,
+        "rate_limited" => account
+            .failure_at
+            .is_none_or(|at| now_ms.saturating_sub(at) >= RATE_LIMIT_COOLDOWN_MS),
+        _ => true,
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -58,6 +146,11 @@ pub struct GatewayAccount {
     pub name: String,
     pub credential: String,
     pub refresh_credential: String,
+    pub enabled: bool,
+    pub state: String,
+    pub failure_at: Option<i64>,
+    pub verification_restored: bool,
+    pub auto_checkin: bool,
 }
 
 /// Read credentials for one provider for the local gateway router.
@@ -66,17 +159,29 @@ pub struct GatewayAccount {
 /// explicitly credential-free.
 pub fn gateway_accounts(provider: &str) -> Result<Vec<GatewayAccount>, String> {
     provider_label(provider).ok_or("暂不支持该积分来源")?;
-    let store = load_store()?;
+    let mut store = load_store()?;
+    if purge_expired_trash(&mut store) {
+        save_store(&store)?;
+    }
     Ok(store
         .accounts
         .into_iter()
         .filter(|account| account.provider == provider)
-        .map(|account| GatewayAccount {
-            id: account.id,
-            provider: account.provider,
-            name: account.name,
-            credential: account.credential,
-            refresh_credential: account.refresh_credential,
+        .filter(|account| account.deleted_at.is_none())
+        .map(|account| {
+            let state = account.normalized_state().to_string();
+            GatewayAccount {
+                id: account.id,
+                provider: account.provider,
+                name: account.name,
+                credential: account.credential,
+                refresh_credential: account.refresh_credential,
+                enabled: account.enabled,
+                state,
+                failure_at: account.failure_at,
+                verification_restored: account.verification_restored,
+                auto_checkin: account.auto_checkin,
+            }
         })
         .collect())
 }
@@ -134,9 +239,14 @@ pub fn list_accounts_for(provider: Option<&str>) -> Result<Value, String> {
         provider_label(provider).ok_or("暂不支持该积分来源")?;
     }
     let store = load_store()?;
+    let mut store = store;
+    if purge_expired_trash(&mut store) {
+        save_store(&store)?;
+    }
     Ok(json!({
         "accounts": store.accounts.iter()
             .filter(|account| provider.is_none_or(|provider| account.provider == provider))
+            .filter(|account| account.deleted_at.is_none())
             .map(|account| json!({
             "id": account.id,
             "provider": account.provider,
@@ -146,6 +256,13 @@ pub fn list_accounts_for(provider: Option<&str>) -> Result<Value, String> {
             "unit": match account.provider.as_str() { "doubao" => "额度", _ => "积分" },
             "updatedAt": account.updated_at,
             "error": account.last_error,
+            "enabled": account.enabled,
+            "state": account.normalized_state(),
+            "upstreamCode": account.upstream_code,
+            "failureAt": account.failure_at,
+            "lastRequestId": account.last_request_id,
+            "verificationRestored": account.verification_restored,
+            "autoCheckin": account.auto_checkin,
         })).collect::<Vec<_>>(),
     }))
 }
@@ -192,6 +309,28 @@ pub fn add_account(
     }
     let _guard = lock_store();
     let mut store = load_store()?;
+
+    /* 同一凭据曾在回收站里 ⇒ 直接恢复，不再插入一条新账号。
+    否则「删除 → 重新添加」会在账号库留下两条同凭据记录（一条活跃、一条回收站）。 */
+    if !credential.is_empty() {
+        if let Some(existing) = store.accounts.iter_mut().find(|account| {
+            account.provider == provider
+                && account.credential == credential
+                && account.deleted_at.is_some()
+        }) {
+            let id = existing.id.clone();
+            existing.deleted_at = None;
+            if !name.trim().is_empty() {
+                existing.name = name.trim().to_string();
+            }
+            if !refresh_credential.is_empty() {
+                existing.refresh_credential = refresh_credential;
+            }
+            save_store(&store)?;
+            return Ok(json!({ "id": id, "restored": true }));
+        }
+    }
+
     let id = uuid::Uuid::new_v4().to_string();
     let account = Account {
         id: id.clone(),
@@ -207,6 +346,14 @@ pub fn add_account(
         daily_remaining: None,
         updated_at: None,
         last_error: None,
+        enabled: true,
+        state: String::new(),
+        upstream_code: None,
+        failure_at: None,
+        last_request_id: None,
+        verification_restored: false,
+        auto_checkin: false,
+        deleted_at: None,
     };
     store.accounts.push(account);
     save_store(&store)?;
@@ -231,6 +378,7 @@ pub(crate) fn export_records(
         .accounts
         .iter()
         .filter(|account| provider.is_none_or(|provider| account.provider == provider))
+        .filter(|account| account.deleted_at.is_none())
         .filter(|account| account_ids.is_empty() || account_ids.iter().any(|id| id == &account.id))
         .map(super::external_accounts_backup::export_record)
         .collect())
@@ -238,7 +386,8 @@ pub(crate) fn export_records(
 
 /// 按「同 provider + 同凭据」 upsert 一条账号。
 ///
-/// 返回 `true` = 新增，`false` = 命中既有记录（只更新名称，不重复添加）。
+/// 返回 `true` = 新增**或从回收站恢复**，`false` = 命中既有活跃记录
+/// （只更新名称，不重复添加）。
 ///
 /// ## 为什么按凭据而不是按 id 去重
 ///
@@ -277,13 +426,26 @@ pub fn upsert_account_entry(
     {
         // 命中既有账号：只更新名称（用户可能在新机器上改过名字）。
         // 凭据相同 ⇒ 不动余额快照，下一次刷新自然会覆盖。
+        // 若该账号在回收站里，重新添加同一凭据视为「恢复」——否则用户会看到
+        // 「添加成功但列表里没有」的鬼故事。
         let id = existing.id.clone();
+        /* 回收站里的同凭据账号被重新添加 / 导入 ⇒ 视为**新导入**（恢复），
+        否则备份往返测试与用户看到的「导入成功」计数会不一致。 */
+        let restored = existing.deleted_at.is_some();
+        let mut changed = false;
+        if restored {
+            existing.deleted_at = None;
+            changed = true;
+        }
         let trimmed = name.trim();
         if !trimmed.is_empty() && trimmed != existing.name {
             existing.name = trimmed.to_string();
+            changed = true;
+        }
+        if changed {
             save_store(&store)?;
         }
-        return Ok((id, false));
+        return Ok((id, restored));
     }
     let label = provider_label(&provider).unwrap_or_default();
     let id = uuid::Uuid::new_v4().to_string();
@@ -301,12 +463,97 @@ pub fn upsert_account_entry(
         daily_remaining: None,
         updated_at: None,
         last_error: None,
+        enabled: true,
+        state: String::new(),
+        upstream_code: None,
+        failure_at: None,
+        last_request_id: None,
+        verification_restored: false,
+        auto_checkin: false,
+        deleted_at: None,
     });
     save_store(&store)?;
     Ok((id, true))
 }
 
+/// 软删除：移入回收站，保留凭据与余额快照，等待用户恢复或彻底删除。
 pub fn remove_account_for(account_id: &str, provider: Option<&str>) -> Result<Value, String> {
+    if let Some(provider) = provider {
+        provider_label(provider).ok_or("暂不支持该积分来源")?;
+    }
+    let _guard = lock_store();
+    let mut store = load_store()?;
+    let account = store
+        .accounts
+        .iter_mut()
+        .find(|account| {
+            account.id == account_id && provider.is_none_or(|provider| account.provider == provider)
+        })
+        .ok_or("第三方积分账号不存在")?;
+    if account.deleted_at.is_some() {
+        return Err("该账号已在回收站".into());
+    }
+    account.deleted_at = Some(Utc::now().timestamp_millis());
+    save_store(&store)?;
+    Ok(json!({ "ok": true, "trashed": true }))
+}
+
+/// 回收站列表：只返回可展示字段，**不返回凭据**。按删除时间倒序。
+pub fn list_trash(provider: Option<&str>) -> Result<Value, String> {
+    if let Some(provider) = provider {
+        provider_label(provider).ok_or("暂不支持该积分来源")?;
+    }
+    let mut store = load_store()?;
+    if purge_expired_trash(&mut store) {
+        save_store(&store)?;
+    }
+    let mut rows: Vec<_> = store
+        .accounts
+        .iter()
+        .filter(|account| account.deleted_at.is_some())
+        .filter(|account| provider.is_none_or(|provider| account.provider == provider))
+        .map(|account| {
+            json!({
+                "id": account.id,
+                "provider": account.provider,
+                "name": account.name,
+                "remaining": account.remaining,
+                "unit": match account.provider.as_str() { "doubao" => "额度", _ => "积分" },
+                "deletedAt": account.deleted_at,
+                "state": account.normalized_state(),
+            })
+        })
+        .collect();
+    rows.sort_by_key(|row| {
+        std::cmp::Reverse(row.get("deletedAt").and_then(Value::as_i64).unwrap_or(0))
+    });
+    Ok(json!({ "accounts": rows }))
+}
+
+/// 从回收站恢复一个账号（凭据仍在，恢复后可直接刷新）。
+pub fn restore_account(account_id: &str, provider: Option<&str>) -> Result<Value, String> {
+    if let Some(provider) = provider {
+        provider_label(provider).ok_or("暂不支持该积分来源")?;
+    }
+    let _guard = lock_store();
+    let mut store = load_store()?;
+    let account = store
+        .accounts
+        .iter_mut()
+        .find(|account| {
+            account.id == account_id && provider.is_none_or(|provider| account.provider == provider)
+        })
+        .ok_or("第三方积分账号不存在")?;
+    if account.deleted_at.is_none() {
+        return Err("该账号不在回收站".into());
+    }
+    account.deleted_at = None;
+    save_store(&store)?;
+    Ok(json!({ "ok": true }))
+}
+
+/// 彻底删除一个回收站账号（不可恢复）。
+pub fn purge_account(account_id: &str, provider: Option<&str>) -> Result<Value, String> {
     if let Some(provider) = provider {
         provider_label(provider).ok_or("暂不支持该积分来源")?;
     }
@@ -314,13 +561,32 @@ pub fn remove_account_for(account_id: &str, provider: Option<&str>) -> Result<Va
     let mut store = load_store()?;
     let before = store.accounts.len();
     store.accounts.retain(|account| {
-        account.id != account_id || provider.is_some_and(|provider| account.provider != provider)
+        !(account.id == account_id
+            && account.deleted_at.is_some()
+            && provider.is_none_or(|provider| account.provider == provider))
     });
     if before == store.accounts.len() {
-        return Err("第三方积分账号不存在".into());
+        return Err("回收站里没有该账号".into());
     }
     save_store(&store)?;
     Ok(json!({ "ok": true }))
+}
+
+/// 清空回收站（按 provider 限定；`None` = 清空全部外部平台）。
+pub fn clear_trash(provider: Option<&str>) -> Result<Value, String> {
+    if let Some(provider) = provider {
+        provider_label(provider).ok_or("暂不支持该积分来源")?;
+    }
+    let _guard = lock_store();
+    let mut store = load_store()?;
+    let before = store.accounts.len();
+    store.accounts.retain(|account| {
+        account.deleted_at.is_none()
+            || provider.is_some_and(|provider| account.provider != provider)
+    });
+    let purged = before - store.accounts.len();
+    save_store(&store)?;
+    Ok(json!({ "ok": true, "purged": purged }))
 }
 
 /// 逐个刷新，单账号失败时保留其他来源结果，并显式携带错误而不伪造 0。
@@ -333,6 +599,9 @@ pub async fn refresh_provider(provider: Option<&str>) -> Result<Value, String> {
         provider_label(provider).ok_or("暂不支持该积分来源")?;
     }
     let mut store = load_store()?;
+    if purge_expired_trash(&mut store) {
+        save_store(&store)?;
+    }
     let client = Client::builder()
         .timeout(REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
@@ -340,8 +609,19 @@ pub async fn refresh_provider(provider: Option<&str>) -> Result<Value, String> {
         .map_err(|error| format!("创建积分查询客户端失败：{error}"))?;
     let mut rows = Vec::with_capacity(store.accounts.len());
     for account in &mut store.accounts {
+        if account.deleted_at.is_some() {
+            continue;
+        }
         if provider.is_some_and(|provider| account.provider != provider) {
             continue;
+        }
+        // 存量账号（旧版导入）的显示名是写死的「豆包（本机客户端）/（网页登录）」。
+        // 刷新时顺手读一次上游用户名回填：只改占位名，用户自定义的名字不动；
+        // 读不到就保持原样（`fetch_doubao_username` 自己吞掉所有失败）。
+        if account.provider == "doubao" && is_doubao_placeholder_name(&account.name) {
+            if let Some(username) = fetch_doubao_username(&account.credential).await {
+                account.name = username;
+            }
         }
         let result = match account.provider.as_str() {
             "doubao" => fetch_doubao(&client, account).await,
@@ -355,6 +635,17 @@ pub async fn refresh_provider(provider: Option<&str>) -> Result<Value, String> {
                 account.daily_remaining = balance.daily_remaining;
                 account.updated_at = Some(Utc::now().timestamp_millis());
                 account.last_error = None;
+                // 余额能读出来 ⇒ 登录态是通的，可以解除 needs_login。
+                // ⚠️ 但**不能**因此解除 needs_verification：豆包的人机验证只作用于
+                // 聊天/领奖链路，余额接口照样能读（参考实现同样保留了这一区分）。
+                // 直接清零会让一条仍被风控的账号重新进池，下一条聊天立刻再撞一次。
+                if account.state != "needs_verification" {
+                    account.state = "ready".to_string();
+                    account.upstream_code = None;
+                    account.failure_at = None;
+                    account.last_request_id = None;
+                    account.verification_restored = false;
+                }
                 rows.push(json!({
                     "id": account.id,
                     "provider": account.provider,
@@ -364,9 +655,18 @@ pub async fn refresh_provider(provider: Option<&str>) -> Result<Value, String> {
                     "dailyRemaining": balance.daily_remaining,
                     "unit": balance.unit,
                     "updatedAt": account.updated_at,
+                    "state": account.normalized_state(),
                 }));
             }
             Err(error) => {
+                // 豆包凭据被判失效时同步账号状态：网关此后不再选它，用户能看到
+                // 「重新登录」而不是一条只带错误文案的普通失败。
+                if account.provider == "doubao" && is_credential_rejected(&error) {
+                    account.state = "needs_login".to_string();
+                    account.upstream_code = Some(710012001);
+                    account.failure_at = Some(Utc::now().timestamp_millis());
+                    account.verification_restored = false;
+                }
                 account.last_error = Some(error.clone());
                 rows.push(json!({
                     "id": account.id,
@@ -377,6 +677,7 @@ pub async fn refresh_provider(provider: Option<&str>) -> Result<Value, String> {
                     "dailyRemaining": account.daily_remaining,
                     "updatedAt": account.updated_at,
                     "error": error,
+                    "state": account.normalized_state(),
                 }));
             }
         }
@@ -390,6 +691,9 @@ pub async fn refresh_provider(provider: Option<&str>) -> Result<Value, String> {
         let _guard = lock_store();
         let mut latest = load_store()?;
         for account in &mut latest.accounts {
+            if account.deleted_at.is_some() {
+                continue;
+            }
             if provider.is_some_and(|provider| account.provider != provider) {
                 continue;
             }
@@ -402,6 +706,21 @@ pub async fn refresh_provider(provider: Option<&str>) -> Result<Value, String> {
                 account.daily_remaining = refreshed.daily_remaining;
                 account.updated_at = refreshed.updated_at;
                 account.last_error = refreshed.last_error.clone();
+                // 显示名同理：刷新时可能刚把占位名换成上游用户名。只在「盘上仍是占位名、
+                // 本轮已拿到真名」时合并，免得把刷新期间用户/导入更新的名字盖回去。
+                if account.provider == "doubao"
+                    && is_doubao_placeholder_name(&account.name)
+                    && !is_doubao_placeholder_name(&refreshed.name)
+                {
+                    account.name = refreshed.name.clone();
+                }
+                // 治理字段同样按 id 合并：刷新成功会解除 needs_login，凭据失效会写入
+                // needs_login —— 只合并余额会让这两条状态在写盘时被静默丢掉。
+                account.state = refreshed.state.clone();
+                account.upstream_code = refreshed.upstream_code;
+                account.failure_at = refreshed.failure_at;
+                account.last_request_id = refreshed.last_request_id.clone();
+                account.verification_restored = refreshed.verification_restored;
             }
         }
         save_store(&latest)?;
@@ -536,6 +855,14 @@ pub async fn probe_doubao_credential(credential: &str) -> Result<f64, String> {
         daily_remaining: None,
         updated_at: None,
         last_error: None,
+        enabled: true,
+        state: String::new(),
+        upstream_code: None,
+        failure_at: None,
+        last_request_id: None,
+        verification_restored: false,
+        auto_checkin: false,
+        deleted_at: None,
     };
     fetch_doubao(&client, &account)
         .await
@@ -548,6 +875,75 @@ pub async fn probe_doubao_credential(credential: &str) -> Result<f64, String> {
 /// 网络故障 ⇒ 落库但把警告带回前端（不能让一次断网把用户挡在门外）。
 pub fn is_credential_rejected(error: &str) -> bool {
     error.contains("登录凭据已失效") || error.contains("登录态已失效")
+}
+
+/// 账号名是否仍是旧版写死的合成名（[`DOUBAO_LOCAL_PLACEHOLDER`] /
+/// [`DOUBAO_WEB_PLACEHOLDER`]）。
+///
+/// 只有这两种名字会被上游用户名回填：用户自己起的名字（哪怕也叫「豆包」）
+/// 不在替换范围内，避免升级时把人的命名改掉。
+pub fn is_doubao_placeholder_name(name: &str) -> bool {
+    name == DOUBAO_LOCAL_PLACEHOLDER || name == DOUBAO_WEB_PLACEHOLDER
+}
+
+/// 从豆包 `/chat/` 首屏 HTML 里取当前登录账号的用户名（**纯函数**，便于单测）。
+///
+/// 结构：`window._ROUTER_DATA` 的 JSON 中
+/// `loaderData.chat_layout.chat_layout.accountInfo.data` 是账号资料，
+/// 优先 `name`、回落 `screen_name`。取不到 / 为空 ⇒ `None`。
+fn parse_doubao_username(html: &str) -> Option<String> {
+    let anchor = html.find("window._ROUTER_DATA")?;
+    let rest = html.get(anchor..)?;
+    let json_start = rest.find('{')?;
+    // JSON 紧跟 `</script>`：从这里截断，别把后面的脚本一起喂给解析器。
+    let json_end = rest.find("</script>")?;
+    let raw = rest.get(json_start..json_end)?;
+    let data: Value = serde_json::from_str(raw.trim().trim_end_matches(';')).ok()?;
+    let profile = data.pointer("/loaderData/chat_layout/chat_layout/accountInfo/data")?;
+    for key in ["name", "screen_name"] {
+        let Some(candidate) = profile.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        // 控制字符会污染 Rust 日志与前端布局；用户名上限 64 字符够用。
+        let cleaned: String = candidate.chars().filter(|ch| !ch.is_control()).collect();
+        let cleaned = cleaned.trim();
+        if !cleaned.is_empty() {
+            return Some(cleaned.chars().take(64).collect());
+        }
+    }
+    None
+}
+
+/// 读豆包当前登录账号的用户名；**任何失败都返回 `None`**，绝不阻断导入 / 刷新。
+///
+/// 数据源是 `/chat/` 的 SSR 首屏（`window._ROUTER_DATA`），比单独找账号接口稳：
+/// passport / alice / samantha 的 user-info 接口对本应用都无权限（error_code 16 / 404）。
+pub async fn fetch_doubao_username(credential: &str) -> Option<String> {
+    if credential.trim().is_empty() {
+        return None;
+    }
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .ok()?;
+    let response = client
+        .get(DOUBAO_CHAT_URL)
+        .header(header::COOKIE, credential)
+        .header(
+            header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header(header::USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) DoubaoDesktop/2.36.15 Chrome/147.0.7727.149 Safari/537.36")
+        .send()
+        .await
+        .ok()?;
+    // 302 跳登录页由 `redirect::none()` 原样返回，不是 2xx ⇒ 直接放弃。
+    if !response.status().is_success() {
+        return None;
+    }
+    let html = response.text().await.ok()?;
+    parse_doubao_username(&html)
 }
 
 async fn fetch_loomy(client: &Client, account: &Account) -> Result<Balance, String> {
@@ -687,9 +1083,222 @@ fn strip_header_prefix<'a>(raw: &'a str, header_name: &str) -> &'a str {
         .unwrap_or(raw)
 }
 
+// ---------------------------------------------------------------------------
+// 账号治理：状态机 + 人工验证恢复 + 启停 / 自动签到开关
+//
+// 对齐 magpie-doubao-egg 的 `AccountState`：`needs_login` / `needs_verification`
+// 的账号**不再参与选号**，否则每次请求都会再撞一次同一堵墙；用户处理完后必须先
+// 「试跑验证」，成功才恢复 `ready`（参考实现用 `/alice/ug/campaign/v3/detail/`
+// 探一次，这里复用余额探测，代价更低）。
+// ---------------------------------------------------------------------------
+
+/// 上游业务码 → 账号状态。非豆包账号不写状态机。
+pub fn state_for_upstream_code(code: i64) -> Option<&'static str> {
+    match code {
+        // 豆包「需要人工验证」：账号被风控，任何请求都会继续失败，只能去官网过人机验证。
+        710022004 => Some("needs_verification"),
+        // 登录态失效：Cookie 过期 / 被踢。
+        710012001 => Some("needs_login"),
+        // 上游限流：短冷却后自动恢复。
+        429 => Some("rate_limited"),
+        _ => None,
+    }
+}
+
+fn find_account_mut<'a>(
+    store: &'a mut Store,
+    provider: &str,
+    account_id: &str,
+) -> Option<&'a mut Account> {
+    store
+        .accounts
+        .iter_mut()
+        .find(|account| account.provider == provider && account.id == account_id)
+}
+
+/// 记录一次上游失败（供网关在请求路径上调用）。
+pub fn mark_account_failure(
+    provider: &str,
+    account_id: &str,
+    state: &str,
+    code: Option<i64>,
+    request_id: Option<&str>,
+    message: &str,
+) -> Result<(), String> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let _guard = lock_store();
+    let mut store = load_store()?;
+    let Some(account) = find_account_mut(&mut store, &provider, account_id) else {
+        return Ok(());
+    };
+    account.state = state.to_string();
+    account.upstream_code = code;
+    account.failure_at = Some(Utc::now().timestamp_millis());
+    account.last_request_id = request_id.map(str::to_string);
+    account.last_error = Some(message.to_string());
+    // 新的失败意味着上一次「我已验证」已经过期，必须重新试跑。
+    if state != "ready" {
+        account.verification_restored = false;
+    }
+    save_store(&store)
+}
+
+/// 一次成功请求后清空失败状态（`verification_restored` 也一并归位）。
+pub fn mark_account_success(provider: &str, account_id: &str) -> Result<(), String> {
+    let provider = provider.trim().to_ascii_lowercase();
+    let _guard = lock_store();
+    let mut store = load_store()?;
+    let Some(account) = find_account_mut(&mut store, &provider, account_id) else {
+        return Ok(());
+    };
+    if account.state.is_empty()
+        && account.upstream_code.is_none()
+        && account.last_error.is_none()
+        && !account.verification_restored
+    {
+        return Ok(());
+    }
+    account.state = "ready".to_string();
+    account.upstream_code = None;
+    account.failure_at = None;
+    account.last_request_id = None;
+    account.last_error = None;
+    account.verification_restored = false;
+    save_store(&store)
+}
+
+fn set_account_flag(
+    provider: &str,
+    account_id: &str,
+    mutate: impl FnOnce(&mut Account),
+) -> Result<Value, String> {
+    let provider = provider.trim().to_ascii_lowercase();
+    provider_label(&provider).ok_or("暂不支持该积分来源")?;
+    let _guard = lock_store();
+    let mut store = load_store()?;
+    let Some(account) = find_account_mut(&mut store, &provider, account_id) else {
+        return Err("第三方积分账号不存在".into());
+    };
+    mutate(account);
+    let row = json!({
+        "id": account.id,
+        "enabled": account.enabled,
+        "state": account.normalized_state(),
+        "autoCheckin": account.auto_checkin,
+        "verificationRestored": account.verification_restored,
+        "lastRequestId": account.last_request_id,
+    });
+    save_store(&store)?;
+    Ok(row)
+}
+
+/// 账号启停（停用后网关与自动签到都不再使用它）。
+pub fn set_account_enabled(
+    provider: &str,
+    account_id: &str,
+    enabled: bool,
+) -> Result<Value, String> {
+    set_account_flag(provider, account_id, |account| account.enabled = enabled)
+}
+
+/// 单账号「自动签到」开关。
+pub fn set_account_auto_checkin(
+    provider: &str,
+    account_id: &str,
+    enabled: bool,
+) -> Result<Value, String> {
+    set_account_flag(provider, account_id, |account| {
+        account.auto_checkin = enabled
+    })
+}
+
+/// 用户点「我已人工验证」：允许账号**单次**试跑（不直接恢复 `ready`）。
+///
+/// 为什么不是直接恢复：人工验证是否真的通过只有上游知道。直接放回池里会让
+/// 一条坏账号继续吃掉请求；单次试跑成功后由 [`mark_account_success`] 自动转正。
+pub fn mark_account_verification_restored(
+    provider: &str,
+    account_id: &str,
+) -> Result<Value, String> {
+    set_account_flag(provider, account_id, |account| {
+        account.verification_restored = true;
+        account.state = "needs_verification".to_string();
+    })
+}
+
+/// 「试跑验证」：用余额探测确认账号是否真的恢复。
+///
+/// 成功 ⇒ `ready`（清空失败状态）；失败 ⇒ 原状态保留，并把错误写回账号。
+pub async fn verify_account(provider: &str, account_id: &str) -> Result<Value, String> {
+    let provider = provider.trim().to_ascii_lowercase();
+    provider_label(&provider).ok_or("暂不支持该积分来源")?;
+    let (name, credential) = {
+        let store = load_store()?;
+        let account = store
+            .accounts
+            .iter()
+            .find(|account| account.provider == provider && account.id == account_id)
+            .ok_or("第三方积分账号不存在")?;
+        (account.name.clone(), account.credential.clone())
+    };
+    let result = match provider.as_str() {
+        "doubao" => probe_doubao_credential(&credential).await.map(|_| ()),
+        _ => Ok(()),
+    };
+    match result {
+        Ok(()) => {
+            mark_account_success(&provider, account_id)?;
+            Ok(json!({"ok": true, "id": account_id, "name": name, "state": "ready"}))
+        }
+        Err(error) => {
+            let state = if is_credential_rejected(&error) {
+                "needs_login"
+            } else {
+                "needs_verification"
+            };
+            mark_account_failure(&provider, account_id, state, None, None, &error)?;
+            Err(error)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 豆包用户名来自 `/chat/` 的 SSR `window._ROUTER_DATA`；后面还有别的 `<script>`
+    /// 时必须只解析前一段 JSON。
+    #[test]
+    fn reads_doubao_username_from_router_data() {
+        let html = r#"<!doctype html><html><body>
+<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"accountInfo":{"data":{"name":"Jack","screen_name":"jack","mobile":"151******11"}}}}}};</script>
+<script>console.log("after")</script></body></html>"#;
+        assert_eq!(parse_doubao_username(html).as_deref(), Some("Jack"));
+    }
+
+    /// `name` 为空时回落 `screen_name`；两者都没有 ⇒ `None`（调用方回落占位名）。
+    #[test]
+    fn doubao_username_falls_back_to_screen_name() {
+        let html = r#"<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"accountInfo":{"data":{"name":"","screen_name":"jack"}}}}}};</script>"#;
+        assert_eq!(parse_doubao_username(html).as_deref(), Some("jack"));
+        assert_eq!(parse_doubao_username("<html>未登录</html>"), None);
+        assert_eq!(
+            parse_doubao_username(
+                r#"<script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{}}};</script>"#
+            ),
+            None
+        );
+    }
+
+    /// 只回填旧版写死的两个合成名；用户自己起的名字一律不动。
+    #[test]
+    fn only_placeholder_names_are_backfilled() {
+        assert!(is_doubao_placeholder_name(DOUBAO_LOCAL_PLACEHOLDER));
+        assert!(is_doubao_placeholder_name(DOUBAO_WEB_PLACEHOLDER));
+        assert!(!is_doubao_placeholder_name("Jack"));
+        assert!(!is_doubao_placeholder_name("豆包"));
+        assert!(!is_doubao_placeholder_name("我的豆包账号"));
+    }
 
     /// ★ P2-8：豆包探测的 **401 / 403 / 302** 三种响应都必须判为凭据失效。
     /// 旧实现只认 401，403/302 会落到 `body_json` 被当成「非 JSON / 网络故障」入库。
@@ -740,5 +1349,112 @@ mod tests {
         assert!(!is_credential_rejected(
             "豆包请求失败：connection reset by peer"
         ));
+    }
+
+    /// 回收站生命周期：删除 → 不在账号列表但可恢复 → 恢复 → 再次删除并彻底清理；
+    /// 超过 30 天的条目在读取时被自动清理（凭据一并消失）。
+    #[test]
+    fn trash_soft_delete_restore_purge_and_expiry() {
+        let home = std::env::temp_dir().join(format!(
+            "buddy-switch-external-trash-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&home).expect("create isolated home");
+        let _guard = crate::modules::config::HomeOverrideGuard::set(&home);
+
+        let (id, added) =
+            upsert_account_entry("doubao", "回收站测试", "sessionid=trash", "").expect("添加账号");
+        assert!(added);
+        let listed = list_accounts_for(Some("doubao")).expect("列出账号");
+        assert_eq!(listed["accounts"].as_array().map(Vec::len), Some(1));
+
+        remove_account_for(&id, Some("doubao")).expect("移入回收站");
+        assert_eq!(
+            list_accounts_for(Some("doubao")).expect("列出账号")["accounts"]
+                .as_array()
+                .map(Vec::len),
+            Some(0),
+            "回收站账号不能出现在账号列表"
+        );
+        let trash = list_trash(Some("doubao")).expect("列出回收站");
+        assert_eq!(trash["accounts"].as_array().map(Vec::len), Some(1));
+        assert!(
+            !trash.to_string().contains("sessionid=trash"),
+            "回收站列表不能泄露凭据"
+        );
+
+        restore_account(&id, Some("doubao")).expect("恢复账号");
+        assert_eq!(
+            list_accounts_for(Some("doubao")).expect("列出账号")["accounts"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            list_trash(Some("doubao")).expect("列出回收站")["accounts"]
+                .as_array()
+                .map(Vec::len),
+            Some(0)
+        );
+
+        remove_account_for(&id, Some("doubao")).expect("再次移入回收站");
+        purge_account(&id, Some("doubao")).expect("彻底删除");
+        assert_eq!(
+            list_trash(Some("doubao")).expect("列出回收站")["accounts"]
+                .as_array()
+                .map(Vec::len),
+            Some(0)
+        );
+
+        let (expired_id, _) =
+            upsert_account_entry("doubao", "过期条目", "sessionid=old", "").expect("添加过期条目");
+        remove_account_for(&expired_id, Some("doubao")).expect("移入回收站");
+        {
+            let mut store = load_store().expect("读 store");
+            let account = store
+                .accounts
+                .iter_mut()
+                .find(|account| account.id == expired_id)
+                .expect("找到过期条目");
+            account.deleted_at = Some(Utc::now().timestamp_millis() - TRASH_RETENTION_MS - 1);
+            save_store(&store).expect("写 store");
+        }
+        assert_eq!(
+            list_trash(Some("doubao")).expect("列出回收站")["accounts"]
+                .as_array()
+                .map(Vec::len),
+            Some(0),
+            "超过 30 天的回收站条目应在读取时清理"
+        );
+    }
+
+    /// 删除 → 重新添加同一凭据 ⇒ 恢复原账号，不产生「活跃 + 回收站」两条同凭据记录。
+    #[test]
+    fn readding_trashed_credential_restores_instead_of_duplicating() {
+        let home = std::env::temp_dir().join(format!(
+            "buddy-switch-external-readd-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&home).expect("create isolated home");
+        let _guard = crate::modules::config::HomeOverrideGuard::set(&home);
+
+        let added = add_account("doubao", "原账号", "sessionid=readd", None).expect("添加");
+        let id = added["id"].as_str().expect("id").to_string();
+        remove_account_for(&id, Some("doubao")).expect("移入回收站");
+
+        let readded = add_account("doubao", "新名字", "sessionid=readd", None).expect("重新添加");
+        assert_eq!(readded["id"].as_str(), Some(id.as_str()), "应恢复原账号");
+        assert_eq!(readded["restored"], true, "应标记为恢复");
+
+        let listed = list_accounts_for(Some("doubao")).expect("列出账号");
+        assert_eq!(listed["accounts"].as_array().map(Vec::len), Some(1));
+        assert_eq!(listed["accounts"][0]["name"], "新名字");
+        assert_eq!(
+            list_trash(Some("doubao")).expect("列出回收站")["accounts"]
+                .as_array()
+                .map(Vec::len),
+            Some(0),
+            "恢复后回收站不应残留同凭据条目"
+        );
     }
 }

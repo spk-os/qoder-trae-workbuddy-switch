@@ -136,15 +136,27 @@ pub mod admin {
     pub async fn config_payload(state: &UnifiedGatewayState) -> Value {
         let config = state.config_snapshot().await;
         let keys = state.keys.list();
+        // 每个在册命名空间**此刻有几个账号**（全部在册，不只是已启用）——
+        // 界面据此把「无账号」的命名空间标出来、不让勾选 / 不让授权给 Key。
+        let accounts: serde_json::Map<String, Value> = gateway_namespace::all_specs()
+            .iter()
+            .map(|spec| {
+                (
+                    spec.id.to_string(),
+                    json!(gateway_namespace::account_count(spec)),
+                )
+            })
+            .collect();
         json!({
             "config": config,
-            // 已启用项按**命名空间表顺序**（与配置文件里的书写顺序无关）
+            // **实际可用**的命名空间（已启用 ∩ 有账号），按命名空间表顺序。
             "namespaces": config
-                .enabled_namespaces()
+                .usable_namespaces()
                 .iter()
                 .map(|spec| spec.id)
                 .collect::<Vec<_>>(),
             "allNamespaces": super::config::known_ids(),
+            "namespaceAccounts": Value::Object(accounts),
             // 只给计数：明细走专门的 keys 命令（一个命令不承担两件事）
             "keys": {
                 "total": keys.len(),
@@ -184,6 +196,7 @@ pub mod admin {
             RelayTarget::Wb(region) => scope_of_wb_region(region).as_str(),
             RelayTarget::Trae(variant) => scope_of_trae_region(variant.region()).as_str(),
             RelayTarget::Qoder(region) => scope_of_qoder_region(region).as_str(),
+            RelayTarget::External(provider) => provider,
         }
     }
 
@@ -248,7 +261,7 @@ pub mod admin {
         let specs = super::state::shared_state()
             .config_snapshot()
             .await
-            .enabled_namespaces();
+            .usable_namespaces();
         let mut pools: Vec<Value> = Vec::new();
         for group in group_pools(&specs) {
             pools.push(pool_of(&group).await);
@@ -262,8 +275,106 @@ pub mod admin {
             RelayTarget::Wb(region) => wb_pool(region).await,
             RelayTarget::Trae(variant) => trae_pool(variant).await,
             RelayTarget::Qoder(region) => qoder_pool(region).await,
+            RelayTarget::External(provider) => external_pool(provider).await,
         };
         pool_object(group.target, &group.namespaces, summary, accounts)
+    }
+
+    /// 外部平台（豆包）：直接读积分来源账号库，**不碰凭据**。
+    ///
+    /// 账号可用性与网关选号同源（`external_credits::gateway_account_routable`），
+    /// 因此「池里显示可用」与「请求真的会被路由到它」不会各说各话。
+    async fn external_pool(provider: &str) -> (Value, Vec<Value>) {
+        let provider = match crate::external::Provider::parse(provider) {
+            Ok(provider) => provider,
+            Err(_) => return (json!({"total": 0, "available": 0}), Vec::new()),
+        };
+        let listed =
+            buddy_switch_core::modules::external_credits::list_accounts_for(Some(provider.key()))
+                .unwrap_or_else(|_| json!({"accounts": []}));
+        let balances: std::collections::HashMap<String, (String, Option<i64>)> = listed
+            .get("accounts")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let id = row.get("id").and_then(Value::as_str)?.to_string();
+                        let name = row.get("name").and_then(Value::as_str)?.to_string();
+                        let credits = row.get("remaining").and_then(|value| {
+                            value
+                                .as_i64()
+                                .or_else(|| value.as_f64().map(|number| number as i64))
+                        });
+                        Some((id, (name, credits)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let gateway =
+            buddy_switch_core::modules::external_credits::gateway_accounts(provider.key())
+                .unwrap_or_default();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut total = 0usize;
+        let mut available = 0usize;
+        let mut cooling = 0usize;
+        let mut disabled = 0usize;
+        let mut expired = 0usize;
+        let mut zero_credits = 0usize;
+        let mut total_credits = 0f64;
+        let mut rows = Vec::new();
+        for account in gateway {
+            total += 1;
+            let routable = buddy_switch_core::modules::external_credits::gateway_account_routable(
+                &account, now,
+            );
+            let status = if !account.enabled {
+                disabled += 1;
+                "disabled"
+            } else if account.state == "needs_login" {
+                expired += 1;
+                "expired"
+            } else if account.state == "rate_limited" {
+                cooling += 1;
+                "cooling"
+            } else if account.state == "needs_verification" {
+                cooling += 1;
+                "needs_verification"
+            } else if routable {
+                available += 1;
+                "available"
+            } else {
+                cooling += 1;
+                "cooling"
+            };
+            let (name, credits) = balances
+                .get(&account.id)
+                .cloned()
+                .unwrap_or_else(|| (account.name.clone(), None));
+            if credits == Some(0) {
+                zero_credits += 1;
+            }
+            if let Some(value) = credits {
+                total_credits += value as f64;
+            }
+            rows.push(json!({
+                "uid": account.id,
+                "name": name,
+                "credits": credits,
+                "status": status,
+            }));
+        }
+        (
+            json!({
+                "total": total,
+                "available": available,
+                "cooling": cooling,
+                "disabled": disabled,
+                "expired": expired,
+                "zero_credits": zero_credits,
+                "total_credits": total_credits,
+            }),
+            rows,
+        )
     }
 
     /// WorkBuddy：与账号库对齐（同 `gateway_status`，否则「刚导入、还没发过请求」的账号不在池里）
@@ -431,7 +542,13 @@ mod tests {
         );
 
         let config = super::admin::config_payload(&state).await;
-        for field in ["config", "namespaces", "allNamespaces", "keys"] {
+        for field in [
+            "config",
+            "namespaces",
+            "allNamespaces",
+            "namespaceAccounts",
+            "keys",
+        ] {
             assert!(
                 config.get(field).is_some(),
                 "config 载荷缺字段 `{field}`（两处宿主与前端都按它取值）：{config}"
@@ -439,6 +556,18 @@ mod tests {
         }
         assert!(config["namespaces"].is_array());
         assert!(config["allNamespaces"].is_array());
+        assert!(
+            config["namespaceAccounts"].is_object(),
+            "namespaceAccounts 必须是 `{{ 命名空间 id → 账号数 }}` 对象：{config}"
+        );
+        // 每个在册命名空间都有一格计数（前端据此禁用无账号命名空间的勾选 / 授权）。
+        for id in config["allNamespaces"].as_array().unwrap() {
+            let id = id.as_str().unwrap();
+            assert!(
+                config["namespaceAccounts"][id].is_u64(),
+                "namespaceAccounts 缺 `{id}` 的计数：{config}"
+            );
+        }
         assert!(config["keys"]["total"].is_number());
         assert!(config["keys"]["active"].is_number());
         // ⚠️ 这两个字段**刻意不在共享载荷里**（各宿主自己补），
@@ -490,16 +619,20 @@ mod tests {
         //   共用一个池」这种归并关系可断言）。退役后仍留着它们 = 给已卸载的客户端开入口。
         let all: Vec<&'static gateway_namespace::NamespaceSpec> =
             gateway_namespace::all_specs().iter().collect();
-        assert_eq!(all.len(), 6, "全量命名空间应恰为 6 条派生层");
+        assert_eq!(all.len(), 7, "全量命名空间 = 6 条派生层 + 1 条外部 doubao");
         assert!(
-            all.iter().all(|spec| spec.default_on),
-            "全量表此时应只有派生层（扩展层已清空）"
+            all.iter()
+                .filter(|spec| !spec.default_on)
+                .map(|spec| spec.id)
+                .collect::<Vec<_>>()
+                == vec!["doubao"],
+            "只有外部 doubao 不进默认集"
         );
         let groups = super::admin::group_pools(&all);
         assert_eq!(
             groups.len(),
-            6,
-            "收敛后每个作用域各成一个池：{:?}",
+            7,
+            "每个作用域 / 外部平台各成一个池：{:?}",
             groups.iter().map(|group| group.target).collect::<Vec<_>>()
         );
         let trae_cn = groups
@@ -512,6 +645,11 @@ mod tests {
             .find(|group| group.target == "trae-global")
             .unwrap();
         assert_eq!(trae_global.namespaces, vec!["trae-global"]);
+        let doubao = groups
+            .iter()
+            .find(|group| group.target == "doubao")
+            .expect("doubao 必须自成一个池");
+        assert_eq!(doubao.namespaces, vec!["doubao"]);
         // 退役的四条**不得**再出现（它们指向已卸载的客户端）。
         for retired in [
             "traework-cn",

@@ -1,15 +1,30 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { AlertTriangle, CloudOff, Coins, Copy, FolderOpen, Info, Loader2, PlugZap, RefreshCw, Users } from "lucide-react";
+import { AlertTriangle, CalendarCheck, CloudOff, Coins, Copy, FolderOpen, Info, Loader2, PlugZap, RefreshCw, Users } from "lucide-react";
 import { toast } from "sonner";
 
 import { ExternalCreditSources } from "@/components/external-credit-sources";
-import { SideSubnav, type SideSubnavItem } from "@/components/shell/side-subnav";
+import { ExternalExportAccountsDialog, ExternalImportAccountsDialog } from "@/components/external-accounts-dialogs";
+import {
+  ExternalRequestLogTable,
+  ExternalUsageCredits,
+  ExternalUsageKeys,
+  ExternalUsageModels,
+  ExternalUsageTrend,
+  inUsageWindow,
+  requestTokens,
+  type ExternalUsageRequest,
+} from "@/components/external-usage-views";
+import { DoubaoCheckinCard, DoubaoCheckinSettings, externalAccountStateLabel } from "@/components/external-doubao-checkin";
+import { SettingsSubnav, type SettingsSubnavItem } from "@/components/settings/settings-subnav";
+import { RuntimeLogCard } from "@/components/settings/runtime-log-card";
 import { GatewayShell } from "@/components/gateway/gateway-shell";
+import { GW_INDEPENDENT_SECTIONS_NO_PROXY, type GatewaySectionId } from "@/components/gateway/gateway-subnav";
 import { SettingsFieldRow, SettingsGroup } from "@/components/settings-primitives";
-import { ScopeChip, scopeLabel } from "@/components/scope-chip";
-import { CreditBalanceArea } from "@/components/usage/credit-balance-area";
+import { RunPill } from "@/components/shell/run-pill";
+import { ScopeChip, ScopeMark, scopeLabel } from "@/components/scope-chip";
 import { StatTiles } from "@/components/usage/stat-tiles";
+import { TokenTrendCard } from "@/components/overview/token-trend-card";
 import { ViewParamBar } from "@/components/usage/view-param-bar";
 import { formatCredits } from "@/components/usage/format";
 import { copyText } from "@/lib/clipboard";
@@ -25,14 +40,22 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import * as api from "@/lib/api";
 import { useT } from "@/lib/i18n";
-import { platformDescriptor, platformOfPath } from "@/lib/platforms/registry";
-import { scopeOf } from "@/lib/scope";
+import {
+  CAPABILITY_LABEL_KEY,
+  platformDescriptor,
+  platformOfPath,
+} from "@/lib/platforms/registry";
+import { CORE_SCOPES, scopeOf, scopeParts, writeLastScope } from "@/lib/scope";
+import { scopeShortcutTarget } from "@/lib/scope-shortcuts";
 import { useScope } from "@/lib/use-scope";
+import { useScopeStatus } from "@/lib/use-scope-status";
+import { useVisibleScopes } from "@/lib/scope-visibility";
 import { useRefreshAction } from "@/lib/use-refresh-action";
 import { getExternalBalanceSamples, getExternalPlatformSettings, recordExternalBalanceSamples, saveExternalPlatformSettings, type ExternalPlatformSettings } from "@/lib/external-platforms";
 import type { TranslationKey } from "@/locales/zh";
 import type { BalancePoint } from "@/lib/usage-charts";
-import { dateKey, usageWindowBounds, type UsageWindow } from "@/lib/usage-window";
+import { dateKey, usageWindowBounds, usageWindowKeys, type UsageWindow } from "@/lib/usage-window";
+import type { OverviewDay } from "@/lib/overview-metrics";
 
 const PROVIDER_DETAILS: Record<api.ExternalCreditProvider, { unit: TranslationKey; auth: TranslationKey }> = {
   doubao: { unit: "externalPlatforms.unit.credits", auth: "externalPlatforms.auth.doubao" },
@@ -49,19 +72,15 @@ function providerFromPath(path: string): api.ExternalCreditProvider | null {
 }
 
 type ExternalDestination = "overview" | "accounts" | "usage" | "gateway" | "settings";
-type ExternalGatewaySection = "overview" | "models" | "integration" | "requests";
-type ExternalSettingsSection = "refresh" | "data";
+type ExternalSettingsSection = "account" | "checkin" | "diagnostics" | "logs" | "backup";
 
-const EXTERNAL_GATEWAY_SECTIONS: readonly SideSubnavItem<ExternalGatewaySection>[] = [
-  { id: "overview", labelKey: "externalPlatforms.gateway.tab.overview" },
-  { id: "models", labelKey: "externalPlatforms.gateway.tab.models" },
-  { id: "integration", labelKey: "externalPlatforms.gateway.tab.integration" },
-  { id: "requests", labelKey: "externalPlatforms.gateway.requestLog" },
-];
-
-const EXTERNAL_SETTINGS_SECTIONS: readonly SideSubnavItem<ExternalSettingsSection>[] = [
-  { id: "refresh", labelKey: "externalPlatforms.settings.subnav.refresh" },
-  { id: "data", labelKey: "externalPlatforms.settings.subnav.data" },
+/** 与 WorkBuddy 设置页同一套子导航壳；只保留外部平台有真内容的分区。 */
+const EXTERNAL_SETTINGS_SECTIONS: readonly SettingsSubnavItem[] = [
+  { id: "account", labelKey: "externalPlatforms.settings.subnav.account" },
+  { id: "checkin", labelKey: "externalPlatforms.settings.subnav.checkin" },
+  { id: "diagnostics", labelKey: "externalPlatforms.settings.subnav.diagnostics" },
+  { id: "logs", labelKey: "externalPlatforms.settings.subnav.logs" },
+  { id: "backup", labelKey: "externalPlatforms.settings.subnav.backup" },
 ];
 
 function ExternalPageError({ message, onRetry }: { message: string; onRetry: () => void }) {
@@ -110,6 +129,8 @@ function ExternalProviderBody({ destination, provider }: { destination: External
   const product = platformOfPath(location.pathname);
   const [region] = useScope(product);
   const scope = scopeOf(product, region);
+  const { statuses } = useScopeStatus();
+  const visibleScopes = useVisibleScopes((state) => state.visibleScopes);
   const [accounts, setAccounts] = useState<api.ExternalCreditAccount[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -120,18 +141,37 @@ function ExternalProviderBody({ destination, provider }: { destination: External
   const [gateway, setGateway] = useState<api.ExternalGatewayStatus | null>(null);
   const [gatewayLoading, setGatewayLoading] = useState(false);
   const [gatewayBusy, setGatewayBusy] = useState(false);
+  const [keyBusy, setKeyBusy] = useState(false);
   const [gatewayModels, setGatewayModels] = useState<string[]>([]);
   const [modelsLoading, setModelsLoading] = useState(false);
-  const [requestUsage, setRequestUsage] = useState<Array<{ id: string; protocol: string; model: string; status: number; inputTokens?: number; outputTokens?: number; totalTokens?: number; completedAt: number }>>([]);
+  const [requestUsage, setRequestUsage] = useState<ExternalUsageRequest[]>([]);
   const [requestUsageLoading, setRequestUsageLoading] = useState(false);
-  const [usageView, setUsageView] = useState<"trend" | "requests" | "samples">("trend");
+  const [usageView, setUsageView] = useState<"trend" | "models" | "requests" | "keys" | "credits">("trend");
   const [viewWindow, setViewWindow] = useState<UsageWindow>({ kind: "preset", days: 14 });
+  const [checkinSnapshot, setCheckinSnapshot] = useState<api.DoubaoCheckinSnapshot | null>(null);
+  const [checkinSnapshotLoading, setCheckinSnapshotLoading] = useState(false);
+  const [checkinPendingBusy, setCheckinPendingBusy] = useState(false);
+  /* 「其他作用域」卡需要的是**所有**外部平台账号；当前平台的账号已由 `accounts` 持有，
+     这里只补另外两家。按 provider 缓存，切页不重复拉。 */
+  const [siblingAccounts, setSiblingAccounts] = useState<Partial<Record<api.ExternalCreditProvider, api.ExternalCreditAccount[]>>>({});
+  const [backupExportOpen, setBackupExportOpen] = useState(false);
+  const [backupImportOpen, setBackupImportOpen] = useState(false);
   const { busy: refreshBusy, run: runRefresh } = useRefreshAction();
   const productName = t(platformDescriptor(product).labelKey);
   const sectionParam = new URLSearchParams(location.search).get("section");
-  const gatewaySection: ExternalGatewaySection = sectionParam === "models" || sectionParam === "integration" || sectionParam === "requests" ? sectionParam : "overview";
-  const settingsSection: ExternalSettingsSection = sectionParam === "data" ? "data" : "refresh";
-  const navigateSection = (section: ExternalGatewaySection | ExternalSettingsSection) => navigate({ pathname: location.pathname, search: `?section=${section}` });
+  /* 网关两个类型共用 ``?section=``：统一网关分区带 `u-` 前缀（与 WorkBuddy 同一套 id），
+     旧链接 `requests` / `integration` 做一次迁移，不让书签落到空页。 */
+  const gatewaySection: GatewaySectionId =
+    sectionParam === "requests" ? "logs"
+      : sectionParam === "integration" ? "overview"
+        : sectionParam === "keys" || sectionParam === "models" || sectionParam === "pool" || sectionParam === "logs"
+          ? sectionParam
+          : "overview";
+  const settingsSection: ExternalSettingsSection =
+    sectionParam === "checkin" || sectionParam === "diagnostics" || sectionParam === "logs" || sectionParam === "backup"
+      ? sectionParam
+      : "account";
+  const navigateSection = (section: GatewaySectionId | ExternalSettingsSection) => navigate({ pathname: location.pathname, search: `?section=${section}` });
 
   const reload = useCallback(async () => {
     setLoading(true);
@@ -159,6 +199,9 @@ function ExternalProviderBody({ destination, provider }: { destination: External
     setGatewayError("");
     setRequestUsage([]);
     setRequestUsageError("");
+    setCheckinSnapshot(null);
+    setSiblingAccounts({});
+    setUsageView("trend");
   }, [provider]);
 
   const refreshGateway = useCallback(async () => {
@@ -177,7 +220,7 @@ function ExternalProviderBody({ destination, provider }: { destination: External
     finally { setGatewayLoading(false); }
   }, [provider]);
 
-  useEffect(() => { if (destination === "gateway" || destination === "overview") void refreshGateway(); }, [destination, refreshGateway]);
+  useEffect(() => { if (destination === "gateway" || destination === "overview" || destination === "settings") void refreshGateway(); }, [destination, refreshGateway]);
 
   const refreshRequestUsage = useCallback(async () => {
     setRequestUsageLoading(true);
@@ -190,6 +233,76 @@ function ExternalProviderBody({ destination, provider }: { destination: External
   }, [provider]);
 
   useEffect(() => { if (destination === "usage") void refreshRequestUsage(); }, [destination, refreshRequestUsage]);
+
+  /* 概览的「未签到」待办与签到卡共用同一份快照；签到卡自己也会拉，
+     但待办需要在卡片之外拿到计数与账号 id，所以页面再取一次（只读、轻量）。 */
+  const refreshCheckinSnapshot = useCallback(async () => {
+    if (provider !== "doubao") {
+      setCheckinSnapshot(null);
+      return;
+    }
+    setCheckinSnapshotLoading(true);
+    try {
+      setCheckinSnapshot(await api.getDoubaoCheckinStatus());
+    } catch {
+      setCheckinSnapshot(null);
+    } finally {
+      setCheckinSnapshotLoading(false);
+    }
+  }, [provider]);
+
+  useEffect(() => {
+    if (destination === "overview" || destination === "settings") void refreshCheckinSnapshot();
+  }, [destination, refreshCheckinSnapshot]);
+
+  /* 「其他作用域」卡要显示另外两家的账号数 / 余额；按 provider 缓存，切页不重复拉。 */
+  const refreshSiblingAccounts = useCallback(async () => {
+    const others = (["doubao", "loomy", "raccoon"] as const).filter((candidate) => candidate !== provider);
+    const entries = await Promise.all(
+      others.map(async (candidate) => [candidate, await api.getExternalCreditProviderAccounts(candidate)] as const),
+    );
+    setSiblingAccounts(Object.fromEntries(entries));
+  }, [provider]);
+
+  useEffect(() => {
+    if (destination === "overview") void refreshSiblingAccounts();
+  }, [destination, refreshSiblingAccounts]);
+
+  const checkinAllPending = async () => {
+    if (!checkinSnapshot || provider !== "doubao" || checkinPendingBusy) return;
+    const pending = checkinSnapshot.accounts.filter((account) => !account.checkedInToday);
+    if (pending.length === 0) {
+      toast.info(t("externalPlatforms.checkin.noPending"));
+      return;
+    }
+    setCheckinPendingBusy(true);
+    let success = 0;
+    let failed = 0;
+    try {
+      for (const item of pending) {
+        const account = accounts.find((candidate) => candidate.id === item.id);
+        if (account && ((account.enabled ?? true) === false || account.state === "needs_login")) continue;
+        try {
+          const result = await api.runDoubaoCheckin(item.id);
+          if (result.checkedInToday) success += 1;
+          else failed += 1;
+        } catch {
+          failed += 1;
+        }
+      }
+      await reload();
+      await refreshCheckinSnapshot();
+      toast.success(t("externalPlatforms.overview.checkinDone", { success, failed }));
+    } finally {
+      setCheckinPendingBusy(false);
+    }
+  };
+
+  function goScope(next: typeof scope) {
+    if (next === scope) return;
+    writeLastScope(window.localStorage, next);
+    navigate(scopeShortcutTarget(next, "overview"));
+  }
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
@@ -223,6 +336,20 @@ function ExternalProviderBody({ destination, provider }: { destination: External
     setSettings(next);
     saveExternalPlatformSettings(provider, next);
     toast.success(t("externalPlatforms.settings.saved"));
+  };
+
+  const rotateGatewayKey = async () => {
+    setKeyBusy(true);
+    setGatewayError("");
+    try {
+      const status = await api.rotateExternalGatewayKey(provider);
+      setGateway(status);
+      toast.success(t("externalPlatforms.gateway.keyRotated"));
+    } catch (cause) {
+      setGatewayError(api.asError(cause));
+    } finally {
+      setKeyBusy(false);
+    }
   };
 
   const setGatewayRunning = async (running: boolean) => {
@@ -275,7 +402,13 @@ function ExternalProviderBody({ destination, provider }: { destination: External
       </div>
       <div className="grow" />
       {destination === "overview" || destination === "usage" ? (
-        <Button className="shrink-0" size="default" variant="outline" onClick={() => void runRefresh(refresh)} disabled={refreshBusy || refreshing || loading}>
+        <Button className="shrink-0" size="default" variant="outline" onClick={() => void runRefresh(async () => {
+          await refresh();
+          if (destination === "overview") {
+            await refreshSiblingAccounts();
+            await refreshCheckinSnapshot();
+          }
+        })} disabled={refreshBusy || refreshing || loading}>
           {refreshBusy || refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}{t("wbStats.externalCredit.refresh")}
         </Button>
       ) : null}
@@ -288,17 +421,20 @@ function ExternalProviderBody({ destination, provider }: { destination: External
     content = <ExternalCreditSources lockedProvider={provider} lowBalanceThreshold={settings.lowBalanceThreshold} onAccountsChange={setAccounts} />;
   } else if (destination === "gateway") {
     content = (
-      /* 与 WorkBuddy 网关页同一个骨架 `GatewayShell`：左侧「类型 + 子导航」栏、右侧内容区。 */
+      /* 与 WorkBuddy 网关页同一个骨架 `GatewayShell`：左侧分区导航、右侧内容区。
+       外部网关只有独立形态（统一网关是 WorkBuddy 跨产品线的能力），因此隐藏类型切换。 */
       <GatewayShell
         type="independent"
-        section={gatewaySection as never}
-        sections={EXTERNAL_GATEWAY_SECTIONS as never}
+        section={gatewaySection}
+        sections={GW_INDEPENDENT_SECTIONS_NO_PROXY}
         onTypeChange={() => undefined}
-        onSelect={(id) => navigateSection(id as ExternalGatewaySection)}
+        onSelect={navigateSection}
+        showTypes={false}
       >
       <div className="space-y-4">
         {gatewayError ? <ExternalPageError message={gatewayError} onRetry={() => void refreshGateway()} /> : null}
-        <Card className="gap-0 overflow-hidden py-0">
+        <Card className={gatewaySection === "overview" ? "gap-0 border-0 bg-transparent py-0 shadow-none" : "gap-0 overflow-hidden py-0"}>
+          {gatewaySection === "overview" ? null : (
           <div className="flex flex-wrap items-center gap-3 border-b border-border/60 px-5 py-3">
             <PlugZap className="size-4 text-muted-foreground" />
             <div className="min-w-0 grow"><h2 className="text-[13px] font-[550]">{t("externalPlatforms.gateway.title", { provider: productName })}</h2><p className="mt-0.5 text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.description")}</p></div>
@@ -306,58 +442,101 @@ function ExternalProviderBody({ destination, provider }: { destination: External
             {gateway?.running ? <Button size="sm" variant="outline" onClick={() => void refreshGateway()} disabled={modelsLoading || gatewayLoading}>{modelsLoading || gatewayLoading ? <Loader2 className="animate-spin" /> : <RefreshCw />}{t("externalPlatforms.gateway.refreshModels")}</Button> : null}
             <Button size="sm" onClick={() => void setGatewayRunning(!gateway?.running)} disabled={gatewayBusy || gatewayLoading || !gateway}>{gatewayBusy ? <Loader2 className="animate-spin" /> : null}{gateway?.running ? t("externalPlatforms.gateway.stop") : t("externalPlatforms.gateway.start")}</Button>
           </div>
-          <div className="px-5 py-4">
+          )}
+          <div className={gatewaySection === "overview" ? "" : "px-5 py-4"}>
             {gatewaySection === "overview" ? (
               <div className="space-y-4">
                 <p className="text-[12px] text-muted-foreground">{t(provider === "doubao" ? "externalPlatforms.gateway.doubaoLimit" : provider === "loomy" ? "externalPlatforms.gateway.loomyLimit" : "externalPlatforms.gateway.raccoonLimit")}</p>
-                {gatewayLoading && !gateway ? <div className="space-y-2" aria-busy="true"><Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-2/3" /></div> : gateway ? <dl className="grid gap-3 rounded-lg border bg-muted/20 p-3 sm:grid-cols-2"><div><dt className="text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.endpoint")}</dt><dd className="mt-1 flex items-center gap-2"><span className="min-w-0 flex-1 select-all break-all font-mono text-[12px]">{gateway.baseUrl}/v1</span><Button size="icon" variant="ghost" aria-label={t("externalPlatforms.gateway.copyEndpoint")} onClick={() => void copyText(`${gateway.baseUrl}/v1`, t("wbStats.gateway.baseUrlCopied"))}><Copy /></Button></dd></div><div><dt className="text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.apiKey")}</dt><dd className="mt-1 flex items-center gap-2"><span className="min-w-0 flex-1 select-all break-all font-mono text-[12px]">{gateway.apiKey}</span><Button size="icon" variant="ghost" aria-label={t("externalPlatforms.gateway.copyKey")} onClick={() => void copyText(gateway.apiKey)}><Copy /></Button></dd></div></dl> : <EmptyState icon={PlugZap} title={t("externalPlatforms.gateway.statusUnavailable")} description={gatewayError || undefined} action={<Button size="sm" variant="outline" onClick={() => void refreshGateway()}>{t("wbStats.gateway.retry")}</Button>} />}
+                {gatewayLoading && !gateway ? (
+                  <div className="space-y-2" aria-busy="true"><Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-2/3" /></div>
+                ) : gateway ? (
+                  <>
+                    {/* ① 网关状态卡（对应 WorkBuddy 网关概览的「网关」卡）。 */}
+                    <div className="rounded-lg border">
+                      <div className="flex flex-wrap items-center gap-3 border-b border-border/60 px-4 py-2.5">
+                        <h3 className="text-[13px] font-[550]">{t("externalPlatforms.gateway.enableGateway")}</h3>
+                        <Badge variant={gateway.running ? "success" : "secondary"} className="gap-1.5">
+                          {gatewayLoading ? <Loader2 className="size-3 animate-spin" aria-hidden="true" /> : null}
+                          {gateway.running ? t("externalPlatforms.gateway.running") : t("externalPlatforms.gateway.stopped")}
+                        </Badge>
+                        <div className="grow" />
+                        <Button size="sm" onClick={() => void setGatewayRunning(!gateway.running)} disabled={gatewayBusy || gatewayLoading}>
+                          {gatewayBusy ? <Loader2 className="animate-spin" /> : null}
+                          {gateway.running ? t("externalPlatforms.gateway.stop") : t("externalPlatforms.gateway.start")}
+                        </Button>
+                      </div>
+                      <div className="space-y-3 px-4 py-3">
+                        <p className="text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.enableDesc")}</p>
+                        <dl className="grid gap-3 sm:grid-cols-2">
+                          <div>
+                            <dt className="text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.bindLabel")}</dt>
+                            <dd className="mt-1 text-xs">{t("externalPlatforms.gateway.loopback")}</dd>
+                          </div>
+                          <div>
+                            <dt className="text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.portLabel")}</dt>
+                            <dd className="mt-1"><code className="font-mono text-xs">{gateway.port}</code></dd>
+                          </div>
+                        </dl>
+                        <p className="text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.poolNote")}</p>
+                        {gatewayError ? (
+                          <div className="rounded-lg border border-destructive/25 bg-destructive/5 px-3 py-2">
+                            <p className="text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.lastError")}</p>
+                            <p className="mt-1 break-words text-xs text-destructive">{gatewayError}</p>
+                          </div>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {/* ② 接入地址卡（对应 WorkBuddy 的「接入地址 + 三行深链」卡）。 */}
+                    <div className="rounded-lg border">
+                      <div className="flex flex-wrap items-center gap-3 border-b border-border/60 px-4 py-2.5">
+                        <h3 className="text-[13px] font-[550]">{t("externalPlatforms.gateway.accessTitle")}</h3>
+                      </div>
+                      <div className="space-y-3 px-4 py-3">
+                        <dl className="grid gap-3 sm:grid-cols-2">
+                          <div>
+                            <dt className="text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.endpoint")}</dt>
+                            <dd className="mt-1 flex items-center gap-2 rounded-lg border bg-muted/20 px-2.5 py-1.5">
+                              <span className="min-w-0 flex-1 select-all break-all font-mono text-[12px]">{gateway.baseUrl}/v1</span>
+                              <Button size="icon" variant="ghost" aria-label={t("externalPlatforms.gateway.copyEndpoint")} onClick={() => void copyText(`${gateway.baseUrl}/v1`, t("wbStats.gateway.baseUrlCopied"))}><Copy /></Button>
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.apiKey")}</dt>
+                            <dd className="mt-1 flex items-center gap-2 rounded-lg border bg-muted/20 px-2.5 py-1.5">
+                              <span className="min-w-0 flex-1 select-all break-all font-mono text-[12px]">{gateway.apiKey}</span>
+                              <Button size="icon" variant="ghost" aria-label={t("externalPlatforms.gateway.copyKey")} onClick={() => void copyText(gateway.apiKey)}><Copy /></Button>
+                            </dd>
+                          </div>
+                        </dl>
+                        <div className="grid gap-2 sm:grid-cols-3">
+                          {[
+                            { key: "pool", label: t("externalPlatforms.gateway.poolTitle"), value: t("externalPlatforms.gateway.poolCount", { n: accounts.length }) },
+                            { key: "models", label: t("externalPlatforms.gateway.models"), value: gateway.running ? (modelsLoading ? "…" : t("externalPlatforms.gateway.modelCount", { n: gatewayModels.length })) : t("externalPlatforms.gateway.startForModels") },
+                            { key: "logs", label: t("externalPlatforms.gateway.requestLog"), value: requestUsageLoading ? "…" : t("externalPlatforms.gateway.requestCountShort", { n: requestUsage.length }) },
+                          ].map((row) => (
+                            <button
+                              key={row.key}
+                              type="button"
+                              onClick={() => navigateSection(row.key as GatewaySectionId)}
+                              className="flex min-w-0 items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/40"
+                            >
+                              <span className="min-w-0 flex-1">
+                                <span className="block text-[11px] text-muted-foreground">{row.label}</span>
+                                <span className="block truncate font-medium">{row.value}</span>
+                              </span>
+                              <span className="shrink-0 text-[11px] text-primary">{t("externalPlatforms.gateway.view")}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <EmptyState icon={PlugZap} title={t("externalPlatforms.gateway.statusUnavailable")} description={gatewayError || undefined} action={<Button size="sm" variant="outline" onClick={() => void refreshGateway()}>{t("wbStats.gateway.retry")}</Button>} />
+                )}
                 {!gateway?.running ? accountShortcut : null}
-                {/* 端口 / 绑定地址 / 账号池 / 模型数：WorkBuddy 网关概览里的那组事实行。 */}
-                {gateway ? (
-                  <div className="flex flex-wrap items-center gap-x-6 gap-y-3 rounded-lg border px-4 py-3 text-xs">
-                    <span className="flex items-center gap-2">
-                      <span className="text-muted-foreground">{t("externalPlatforms.gateway.portLabel")}</span>
-                      <code className="font-mono">{gateway.port}</code>
-                    </span>
-                    <span className="flex items-center gap-2">
-                      <span className="text-muted-foreground">{t("externalPlatforms.gateway.bindLabel")}</span>
-                      <span>{t("externalPlatforms.gateway.loopback")}</span>
-                    </span>
-                    <span className="flex items-center gap-2">
-                      <span className="text-muted-foreground">{t("externalPlatforms.gateway.poolTitle")}</span>
-                      {accounts.length
-                        ? <span>{t("externalPlatforms.gateway.poolCount", { n: accounts.length })}</span>
-                        : <span className="text-warning">{t("externalPlatforms.gateway.poolEmpty")}</span>}
-                    </span>
-                    {gateway.running ? (
-                      <span className="flex items-center gap-2">
-                        <span className="text-muted-foreground">{t("externalPlatforms.gateway.models")}</span>
-                        <span>{modelsLoading ? "…" : t("externalPlatforms.gateway.modelCount", { n: gatewayModels.length })}</span>
-                      </span>
-                    ) : null}
-                    <span className="flex items-center gap-2">
-                      <Button size="sm" variant="ghost" onClick={() => void refreshRequestUsage()}>
-                        {requestUsageLoading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-                        {t("externalPlatforms.gateway.requestLog")}
-                      </Button>
-                      <Button size="sm" variant="ghost" onClick={() => void api.openDataDir(scope)}>
-                        <FolderOpen />{t("externalPlatforms.gateway.openDataDir")}
-                      </Button>
-                    </span>
-                  </div>
-                ) : null}
-                {/* 账号池隔离说明（与 WorkBuddy 网关「说明行」同一位置与语气）。 */}
-                <p className="text-[11.5px] text-muted-foreground">
-                  {t("externalPlatforms.gateway.poolNote")}
-                </p>
                 {requestUsageError ? <ExternalPageError message={requestUsageError} onRetry={() => void refreshRequestUsage()} /> : null}
-                {/* 最近失败原因：启动失败/上游报错时唯一能自证的信息。 */}
-                {gatewayError ? (
-                  <div className="rounded-lg border px-4 py-3">
-                    <p className="text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.lastError")}</p>
-                    <p className="mt-1 break-words text-xs text-destructive">{gatewayError}</p>
-                  </div>
-                ) : null}
               </div>
             ) : null}
             {gatewaySection === "models" ? (
@@ -365,9 +544,15 @@ function ExternalProviderBody({ destination, provider }: { destination: External
                 {gatewayLoading || modelsLoading ? <div className="space-y-2" aria-busy="true"><Skeleton className="h-8 w-56" /><Skeleton className="h-8 w-80" /></div> : gateway?.running ? gatewayModels.length ? <div className="flex flex-wrap gap-2">{gatewayModels.map((model) => <span key={model} className="rounded-md border bg-card px-2 py-1 font-mono text-xs">{model}</span>)}</div> : <EmptyState icon={PlugZap} title={t("externalPlatforms.gateway.noModels")} description={t("externalPlatforms.gateway.description")} /> : <EmptyState icon={PlugZap} title={t("externalPlatforms.gateway.startForModels")} description={t("externalPlatforms.gateway.modelsNote")} action={<Button size="sm" onClick={() => void setGatewayRunning(true)} disabled={gatewayBusy || !gateway}>{t("externalPlatforms.gateway.start")}</Button>} />}
               </div>
             ) : null}
-            {gatewaySection === "integration" ? (
-              <div className="space-y-3">
-                {gatewayLoading || modelsLoading ? <div className="space-y-2" aria-busy="true"><Skeleton className="h-4 w-48" /><Skeleton className="h-28 w-full" /></div> : gateway?.running ? <><div><h3 className="text-[13px] font-[550]">{t("externalPlatforms.gateway.integrationTitle")}</h3><p className="mt-0.5 text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.integrationDescription")}</p></div><div className="space-y-2"><Label>{t("externalPlatforms.gateway.example")}</Label><pre className="overflow-x-auto rounded-lg border bg-muted/40 p-3 text-xs">{`curl ${gateway.baseUrl}/v1/chat/completions \\
+            {/* 接入说明并回概览（与 WorkBuddy 网关一致）。 */}
+            {gatewaySection === "overview" ? (
+              <div className="rounded-lg border">
+                <div className="border-b border-border/60 px-4 py-2.5">
+                  <h3 className="text-[13px] font-[550]">{t("externalPlatforms.gateway.integrationTitle")}</h3>
+                  <p className="mt-0.5 text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.integrationDescription")}</p>
+                </div>
+                <div className="space-y-3 px-4 py-3">
+                {gatewayLoading || modelsLoading ? <div className="space-y-2" aria-busy="true"><Skeleton className="h-4 w-48" /><Skeleton className="h-28 w-full" /></div> : gateway?.running ? <><div className="space-y-2"><Label>{t("externalPlatforms.gateway.example")}</Label><pre className="overflow-x-auto rounded-lg border bg-muted/40 p-3 text-xs">{`curl ${gateway.baseUrl}/v1/chat/completions \\
   -H "Authorization: Bearer ${gateway.apiKey}" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"${gatewayModels[0] ?? "<model-id>"}","messages":[{"role":"user","content":"Hello"}],"stream":true}'`}</pre></div>{provider === "doubao" ? <div className="space-y-2 border-t pt-4">{[
@@ -378,11 +563,71 @@ function ExternalProviderBody({ destination, provider }: { destination: External
   -H "Authorization: Bearer ${gateway.apiKey}" \\
   -H "Content-Type: application/json" \\
   -d '{"model":"${sample.model}","prompt":"${sample.prompt}"}'`}</pre></div>)}</div> : null}</> : <EmptyState icon={PlugZap} title={t("externalPlatforms.gateway.integrationUnavailable")} description={t("externalPlatforms.gateway.modelsNote")} action={<Button size="sm" onClick={() => void setGatewayRunning(true)} disabled={gatewayBusy || !gateway}>{t("externalPlatforms.gateway.startForIntegration")}</Button>} />}
+                </div>
               </div>
             ) : null}
             {/* 请求记录：WorkBuddy 网关概览有「请求日志」视图，外部平台此前只在用量页有，
                 网关页看不到 —— 这里补同一份账本视图（数据源 `getExternalGatewayUsage`）。 */}
-            {gatewaySection === "requests" ? (
+            {/* 密钥：外部网关是**单 Key** 模型（本机回环、一个 provider 一把）。
+                与 WorkBuddy 的多 Key 列表形态不同，但「复制 / 轮换 / 失效说明」同款。 */}
+            {gatewaySection === "keys" ? (
+              <div className="space-y-4">
+                <p className="text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.keysNote")}</p>
+                {gatewayLoading && !gateway ? <div className="space-y-2" aria-busy="true"><Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-2/3" /></div> : gateway ? (
+                  <div className="space-y-4">
+                    <div>
+                      <Label>{t("externalPlatforms.gateway.endpoint")}</Label>
+                      <div className="mt-1.5 flex items-center gap-2 rounded-lg border bg-muted/20 px-3 py-2">
+                        <code className="min-w-0 flex-1 select-all break-all font-mono text-[12px]">{gateway.baseUrl}/v1</code>
+                        <Button size="icon" variant="ghost" aria-label={t("externalPlatforms.gateway.copyEndpoint")} onClick={() => void copyText(`${gateway.baseUrl}/v1`, t("wbStats.gateway.baseUrlCopied"))}><Copy /></Button>
+                      </div>
+                    </div>
+                    <div>
+                      <Label>{t("externalPlatforms.gateway.apiKey")}</Label>
+                      <div className="mt-1.5 flex items-center gap-2 rounded-lg border bg-muted/20 px-3 py-2">
+                        <code className="min-w-0 flex-1 select-all break-all font-mono text-[12px]">{gateway.apiKey}</code>
+                        <Button size="icon" variant="ghost" aria-label={t("externalPlatforms.gateway.copyKey")} onClick={() => void copyText(gateway.apiKey)}><Copy /></Button>
+                        <Button size="sm" variant="outline" disabled={keyBusy} onClick={() => void rotateGatewayKey()}>
+                          {keyBusy ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                          {t("externalPlatforms.gateway.rotateKey")}
+                        </Button>
+                      </div>
+                      <p className="mt-2 text-[11px] text-warning">{t("externalPlatforms.gateway.rotateNote")}</p>
+                    </div>
+                  </div>
+                ) : <EmptyState icon={PlugZap} title={t("externalPlatforms.gateway.statusUnavailable")} description={gatewayError || undefined} action={<Button size="sm" variant="outline" onClick={() => void refreshGateway()}>{t("wbStats.gateway.retry")}</Button>} />}
+              </div>
+            ) : null}
+            {/* 账号池：只读视图，账号治理统一在「账号」页做（避免两处各写一套启停/验证）。 */}
+            {gatewaySection === "pool" ? (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <p className="min-w-0 grow text-[11.5px] text-muted-foreground">{t("externalPlatforms.gateway.poolNote")}</p>
+                  {accountShortcut}
+                </div>
+                {accounts.length ? (
+                  <div className="divide-y rounded-lg border">
+                    {accounts.map((account) => {
+                      const stateLabel = externalAccountStateLabel(account);
+                      return (
+                        <div key={account.id} className="grid gap-2 px-3 py-2.5 text-xs sm:grid-cols-[1fr_auto_auto] sm:items-center">
+                          <div className="min-w-0">
+                            <div className="truncate font-medium">{account.name || t(`wbStats.externalCredit.provider.${account.provider}` as TranslationKey)}</div>
+                            {account.error ? <div className="truncate text-[11px] text-destructive">{account.error}</div> : null}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {stateLabel ? <Badge variant="secondary" className="rounded-md">{t(stateLabel)}</Badge> : <Badge variant="success" className="rounded-md">{t("externalPlatforms.gateway.poolAvailable")}</Badge>}
+                            {account.enabled === false ? <Badge variant="outline" className="rounded-md">{t("externalPlatforms.accountState.disabled")}</Badge> : null}
+                          </div>
+                          <div className="tabular-nums text-muted-foreground">{account.remaining == null ? "—" : `${formatCredits(account.remaining)} ${account.unit ?? t("externalPlatforms.unit.credits")}`}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : <EmptyState icon={Users} title={t("externalPlatforms.gateway.poolEmpty")} description={t("externalPlatforms.gateway.poolEmptyHint")} action={accountShortcut} />}
+              </div>
+            ) : null}
+            {gatewaySection === "logs" ? (
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center gap-3">
                   <p className="min-w-0 grow text-[11.5px] text-muted-foreground">{t("externalPlatforms.usage.requestsNote")}</p>
@@ -396,16 +641,7 @@ function ExternalProviderBody({ destination, provider }: { destination: External
                 ) : requestUsage.length ? (
                   <>
                     <p className="text-[11px] text-muted-foreground">{t("externalPlatforms.gateway.requestCount", { n: requestUsage.length })}</p>
-                    <div className="max-h-96 divide-y rounded-lg border">
-                      {requestUsage.slice().sort((a, b) => b.completedAt - a.completedAt).map((row) => (
-                        <div key={row.id} className="grid gap-1 px-3 py-2.5 text-xs sm:grid-cols-[1fr_auto_auto]">
-                          <span className="truncate font-mono">{row.model} · {row.protocol}</span>
-                          <span className={row.status >= 400 ? "text-destructive" : "text-muted-foreground"}>HTTP {row.status}</span>
-                          <span className="text-muted-foreground">{row.inputTokens != null || row.outputTokens != null ? `${row.inputTokens ?? 0} + ${row.outputTokens ?? 0} tokens` : row.totalTokens != null ? `${row.totalTokens} tokens` : "—"}</span>
-                          <span className="text-muted-foreground sm:col-span-3">{new Date(row.completedAt).toLocaleString()}</span>
-                        </div>
-                      ))}
-                    </div>
+                    <ExternalRequestLogTable rows={requestUsage.slice().sort((a, b) => b.completedAt - a.completedAt)} />
                   </>
                 ) : (
                   <EmptyState icon={PlugZap} title={t("externalPlatforms.usage.noRequests")} description={t("externalPlatforms.gateway.noRequestsYet")} />
@@ -418,31 +654,133 @@ function ExternalProviderBody({ destination, provider }: { destination: External
       </GatewayShell>
     );
   } else if (destination === "settings") {
+    const readyCount = accounts.filter(
+      (account) => (account.enabled ?? true) && account.state !== "needs_login" && !account.error,
+    ).length;
+    const attentionAccounts = Math.max(0, accounts.length - readyCount);
+    const browserReady = checkinSnapshot?.browser.available ?? false;
     content = (
       <div data-split-layout className="min-w-0">
-        <SideSubnav active={settingsSection} items={EXTERNAL_SETTINGS_SECTIONS} onSelect={navigateSection} ariaLabel={t("externalPlatforms.settings.title", { provider: productName })} />
+        <SettingsSubnav
+          active={settingsSection}
+          items={EXTERNAL_SETTINGS_SECTIONS}
+          onSelect={(id) => { void navigateSection(id as ExternalSettingsSection); }}
+        />
         <div className="min-w-0 flex-1 space-y-4">
           {/* 与 WorkBuddy / Trae 设置页同一形态（issue #122 的「这一页影响谁」说明条）。 */}
           <div className="flex items-start gap-2 rounded-[10px] bg-muted px-3 py-2 text-[12px] leading-[1.5] text-muted-foreground">
             <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
             <span>{t("externalPlatforms.settings.scopeNote", { provider: productName })}</span>
           </div>
-          {settingsSection === "refresh" ? <SettingsGroup id="external-platform-settings" title={t("externalPlatforms.settings.title", { provider: productName })}>
-            <SettingsFieldRow label={t("externalPlatforms.settings.refreshInterval")} description={t("externalPlatforms.settings.refreshDescription")}>
-              <Select value={String(settings.autoRefreshMinutes)} onValueChange={(value) => updateSettings({ ...settings, autoRefreshMinutes: Number(value) as ExternalPlatformSettings["autoRefreshMinutes"] })}>
-                <SelectTrigger className="h-8 w-full sm:w-[240px]"><SelectValue /></SelectTrigger>
-                <SelectContent><SelectItem value="0">{t("externalPlatforms.settings.refreshOff")}</SelectItem>{[5, 15, 30, 60].map((minutes) => <SelectItem key={minutes} value={String(minutes)}>{t("externalPlatforms.settings.refreshMinutes", { minutes })}</SelectItem>)}</SelectContent>
-              </Select>
-            </SettingsFieldRow>
-            <SettingsFieldRow htmlFor="external-low-balance" label={t("externalPlatforms.settings.lowBalance")} description={t("externalPlatforms.settings.lowBalanceHelp")}>
-              <Input id="external-low-balance" className="h-8 w-full sm:w-[240px]" type="number" min="0" step="1" value={settings.lowBalanceThreshold} onChange={(event) => setSettings({ ...settings, lowBalanceThreshold: Math.max(0, Number(event.target.value) || 0) })} onBlur={() => { if (getExternalPlatformSettings(provider).lowBalanceThreshold !== settings.lowBalanceThreshold) updateSettings(settings); }} />
-            </SettingsFieldRow>
-          </SettingsGroup> : null}
-          {settingsSection === "data" ? <SettingsGroup id="external-platform-account-info" title={t("externalPlatforms.settings.localDataTitle")}>
-            <SettingsFieldRow label={t("externalPlatforms.settings.auth")}><span className="text-[12px] text-muted-foreground">{t(PROVIDER_DETAILS[provider].auth)}</span></SettingsFieldRow>
-            <SettingsFieldRow label={t("externalPlatforms.settings.data")}><span className="text-[12px] text-muted-foreground">{t("externalPlatforms.settings.dataValue")}</span></SettingsFieldRow>
-            <SettingsFieldRow label={t("externalPlatforms.settings.accounts")}><Button size="sm" variant="outline" onClick={() => navigate(`/s/${scope}/accounts`)}>{t("nav.accounts")}</Button></SettingsFieldRow>
-          </SettingsGroup> : null}
+
+          {settingsSection === "account" ? (
+            <>
+              <SettingsGroup id="external-platform-account" title={t("externalPlatforms.settings.groupAccount")}>
+                <SettingsFieldRow label={t("externalPlatforms.settings.accounts")} description={t("externalPlatforms.settings.scopeAccount", { provider: productName })}>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12px] text-muted-foreground">{t("externalPlatforms.settings.accountCount", { n: accounts.length })}</span>
+                    <Button size="sm" variant="outline" onClick={() => navigate(`/s/${scope}/accounts`)}>{t("nav.accounts")}</Button>
+                  </div>
+                </SettingsFieldRow>
+                <SettingsFieldRow label={t("externalPlatforms.settings.auth")}>
+                  <span className="text-[12px] text-muted-foreground">{t(PROVIDER_DETAILS[provider].auth)}</span>
+                </SettingsFieldRow>
+                <SettingsFieldRow label={t("externalPlatforms.settings.data")}>
+                  <span className="text-[12px] text-muted-foreground">{t("externalPlatforms.settings.dataValue")}</span>
+                </SettingsFieldRow>
+              </SettingsGroup>
+              <SettingsGroup id="external-platform-refresh" title={t("externalPlatforms.settings.groupRefresh")}>
+                <SettingsFieldRow label={t("externalPlatforms.settings.refreshInterval")} description={t("externalPlatforms.settings.refreshDescription")}>
+                  <Select value={String(settings.autoRefreshMinutes)} onValueChange={(value) => updateSettings({ ...settings, autoRefreshMinutes: Number(value) as ExternalPlatformSettings["autoRefreshMinutes"] })}>
+                    <SelectTrigger className="h-8 w-full sm:w-[240px]"><SelectValue /></SelectTrigger>
+                    <SelectContent><SelectItem value="0">{t("externalPlatforms.settings.refreshOff")}</SelectItem>{[5, 15, 30, 60].map((minutes) => <SelectItem key={minutes} value={String(minutes)}>{t("externalPlatforms.settings.refreshMinutes", { minutes })}</SelectItem>)}</SelectContent>
+                  </Select>
+                </SettingsFieldRow>
+                <SettingsFieldRow htmlFor="external-low-balance" label={t("externalPlatforms.settings.lowBalance")} description={t("externalPlatforms.settings.lowBalanceHelp")}>
+                  <Input id="external-low-balance" className="h-8 w-full sm:w-[240px]" type="number" min="0" step="1" value={settings.lowBalanceThreshold} onChange={(event) => setSettings({ ...settings, lowBalanceThreshold: Math.max(0, Number(event.target.value) || 0) })} onBlur={() => { if (getExternalPlatformSettings(provider).lowBalanceThreshold !== settings.lowBalanceThreshold) updateSettings(settings); }} />
+                </SettingsFieldRow>
+              </SettingsGroup>
+            </>
+          ) : null}
+
+          {settingsSection === "checkin" ? (
+            <SettingsGroup id="external-platform-checkin" title={t("externalPlatforms.checkin.settingsLabel")}>
+              {provider === "doubao" ? (
+                <SettingsFieldRow label={t("externalPlatforms.checkin.title")} description={t("externalPlatforms.checkin.settingsHelp")}>
+                  <DoubaoCheckinSettings />
+                </SettingsFieldRow>
+              ) : (
+                <SettingsFieldRow label={t("externalPlatforms.checkin.settingsLabel")}>
+                  <span className="text-[12px] text-muted-foreground">{t("externalPlatforms.settings.checkinProviderOnly")}</span>
+                </SettingsFieldRow>
+              )}
+            </SettingsGroup>
+          ) : null}
+
+          {settingsSection === "diagnostics" ? (
+            <>
+              <SettingsGroup id="external-platform-diagnostics" title={t("externalPlatforms.settings.groupDiagnostics")}>
+                {provider === "doubao" ? (
+                  <SettingsFieldRow label={t("externalPlatforms.settings.browser")} description={checkinSnapshot?.browser.path ?? undefined}>
+                    <Badge variant={browserReady ? "success" : "secondary"}>
+                      {browserReady ? t("externalPlatforms.settings.browserReady") : t("externalPlatforms.settings.browserMissing")}
+                    </Badge>
+                  </SettingsFieldRow>
+                ) : null}
+                <SettingsFieldRow label={t("externalPlatforms.settings.gateway")}>
+                  <div className="flex items-center gap-2">
+                    <Badge variant={gateway?.running ? "success" : "secondary"}>
+                      {gateway?.running ? t("externalPlatforms.settings.gatewayRunning") : t("externalPlatforms.settings.gatewayStopped")}
+                    </Badge>
+                    <Button size="sm" variant="outline" onClick={() => navigate(`/s/${scope}/gateway`)}>{t("nav.apiService")}</Button>
+                  </div>
+                </SettingsFieldRow>
+                <SettingsFieldRow label={t("externalPlatforms.settings.dataDir")}>
+                  <Button size="sm" variant="outline" onClick={() => void api.openDataDir(scope)}><FolderOpen />{t("externalPlatforms.settings.openDataDir")}</Button>
+                </SettingsFieldRow>
+              </SettingsGroup>
+              <SettingsGroup id="external-platform-health" title={t("externalPlatforms.settings.accountHealth")}>
+                <SettingsFieldRow label={t("externalPlatforms.settings.accountHealth")}>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12px] text-muted-foreground">{t("externalPlatforms.settings.accountHealthValue", { ready: readyCount, attention: attentionAccounts })}</span>
+                    <Button size="sm" variant="outline" onClick={() => navigate(`/s/${scope}/accounts`)}>{t("nav.accounts")}</Button>
+                  </div>
+                </SettingsFieldRow>
+              </SettingsGroup>
+            </>
+          ) : null}
+
+          {settingsSection === "logs" ? (
+            <div className="space-y-3">
+              <p className="px-1 text-[11.5px] text-muted-foreground">{t("externalPlatforms.settings.logsNote")}</p>
+              <RuntimeLogCard />
+            </div>
+          ) : null}
+
+          {settingsSection === "backup" ? (
+            <>
+              <SettingsGroup id="external-platform-backup" title={t("externalPlatforms.settings.groupBackup")}>
+                <SettingsFieldRow label={t("externalPlatforms.settings.backupExport")} description={t("externalPlatforms.settings.backupExportDesc")}>
+                  <Button size="sm" variant="outline" onClick={() => setBackupExportOpen(true)} disabled={accounts.length === 0}>
+                    {t("externalPlatforms.export.submit")}
+                  </Button>
+                </SettingsFieldRow>
+                <SettingsFieldRow label={t("externalPlatforms.settings.backupImport")} description={t("externalPlatforms.settings.backupImportDesc")}>
+                  <Button size="sm" variant="outline" onClick={() => setBackupImportOpen(true)}>{t("externalPlatforms.import.title")}</Button>
+                </SettingsFieldRow>
+              </SettingsGroup>
+              <div className="flex items-start gap-2 rounded-[10px] border border-amber-500/25 bg-amber-500/5 px-3.5 py-2.5 text-[11.5px] leading-[1.5] text-amber-700 dark:text-amber-300">
+                <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                <span>{t("externalPlatforms.settings.backupSecurity")}</span>
+              </div>
+              <ExternalExportAccountsDialog open={backupExportOpen} onOpenChange={setBackupExportOpen} accounts={accounts} />
+              <ExternalImportAccountsDialog
+                open={backupImportOpen}
+                onOpenChange={setBackupImportOpen}
+                onImported={() => { void reload(); }}
+              />
+            </>
+          ) : null}
         </div>
       </div>
     );
@@ -453,31 +791,15 @@ function ExternalProviderBody({ destination, provider }: { destination: External
       const day = dateKey(new Date(timestamp));
       return day >= from && day <= to;
     };
-    const history = samples.filter((sample) => currentIds.has(sample.accountId) && inWindow(sample.sampledAt)).slice().sort((a, b) => b.sampledAt - a.sampledAt).slice(0, 500);
-    /* 每个账号「上一条采样」一次算好：逐行现扫再排序是 O(n² log n)，500 行 × 5000 条会卡住渲染。
-       用**全量** `samples` 而不是窗口内的 `history` —— 窗口第一条的「上一条」可能在窗口之外。
-       只在「本机快照」视图需要，别的视图不算。 */
-    const previousBySample = usageView === "samples" ? (() => {
-      const index = new Map<string, (typeof samples)[number] | null>();
-      const byAccount = new Map<string, (typeof samples)[number][]>();
-      for (const sample of samples) {
-        const bucket = byAccount.get(sample.accountId);
-        if (bucket) bucket.push(sample);
-        else byAccount.set(sample.accountId, [sample]);
-      }
-      for (const bucket of byAccount.values()) {
-        bucket.sort((a, b) => a.sampledAt - b.sampledAt);
-        bucket.forEach((sample, position) => {
-          index.set(`${sample.accountId}-${sample.sampledAt}`, position > 0 ? bucket[position - 1] : null);
-        });
-      }
-      return index;
-    })() : new Map<string, (typeof samples)[number] | null>();
-    const filteredRequests = requestUsage.filter((row) => inWindow(row.completedAt)).slice().sort((a, b) => b.completedAt - a.completedAt);
+    const history = samples
+      .filter((sample) => currentIds.has(sample.accountId) && inWindow(sample.sampledAt))
+      .slice()
+      .sort((a, b) => b.sampledAt - a.sampledAt);
+    /* 每日余额点：同一账号一天内只取最后一条，避免刷新两次把折线拉出锯齿。 */
     const daily = new Map<string, Map<string, (typeof history)[number]>>();
     for (const sample of history) {
       const day = dateKey(new Date(sample.sampledAt));
-      const perAccount = daily.get(day) ?? new Map();
+      const perAccount = daily.get(day) ?? new Map<string, (typeof history)[number]>();
       const previous = perAccount.get(sample.accountId);
       if (!previous || previous.sampledAt < sample.sampledAt) perAccount.set(sample.accountId, sample);
       daily.set(day, perAccount);
@@ -491,25 +813,14 @@ function ExternalProviderBody({ destination, provider }: { destination: External
     const max = Math.max(...values);
     const baseline = rows.length ? min - Math.max((max - min) * 0.35, Math.abs(min) * 0.01, 1) : 0;
     const points: BalancePoint[] = rows.map((row) => ({ ...row, baseline }));
-    const knownTokens = filteredRequests.reduce((sum, row) => sum + (row.totalTokens ?? ((row.inputTokens ?? 0) + (row.outputTokens ?? 0))), 0);
-    const hasKnownTokens = filteredRequests.some((row) => row.totalTokens != null || row.inputTokens != null || row.outputTokens != null);
-    const usageTiles = usageView === "trend"
-      ? [
-          { icon: Coins, label: t("externalPlatforms.overview.balance"), value: loading ? "—" : hasBalance ? `${formatCredits(totalBalance)} ${t(PROVIDER_DETAILS[provider].unit)}` : "—" },
-          { icon: RefreshCw, label: t("externalPlatforms.usage.sampleCount"), value: String(history.length), hint: t("externalPlatforms.usage.sampleNote") },
-          { icon: Users, label: t("externalPlatforms.overview.accounts"), value: loading ? "—" : String(accounts.length) },
-        ]
-      : usageView === "requests"
-        ? [
-            { icon: PlugZap, label: t("externalPlatforms.usage.requestsTitle"), value: requestUsageLoading ? "—" : String(filteredRequests.length) },
-            { icon: Coins, label: t("externalPlatforms.usage.tokensReported"), value: requestUsageLoading ? "—" : hasKnownTokens ? formatCredits(knownTokens) : "—", hint: t("externalPlatforms.usage.tokenSource") },
-            { icon: AlertTriangle, label: t("externalPlatforms.usage.failedRequests"), value: requestUsageLoading ? "—" : String(filteredRequests.filter((row) => row.status >= 400).length) },
-          ]
-        : [
-            { icon: RefreshCw, label: t("externalPlatforms.usage.sampleCount"), value: String(history.length) },
-            { icon: Users, label: t("externalPlatforms.overview.accounts"), value: String(new Set(history.map((sample) => sample.accountId)).size) },
-            { icon: Coins, label: t("externalPlatforms.usage.sampledBalance"), value: history.length ? `${formatCredits(history[0].remaining)} ${t(PROVIDER_DETAILS[provider].unit)}` : "—" },
-          ];
+    const filteredRequests = requestUsage
+      .filter((row) => inWindow(row.completedAt))
+      .slice()
+      .sort((a, b) => b.completedAt - a.completedAt);
+    const refreshAll = () => {
+      void refreshRequestUsage();
+      void reload();
+    };
     content = (
       <div className="space-y-4">
         {/* 与 WorkBuddy 用量页同一节奏：Tab 条 `mb-4` → 参数条 `mb-4` → 内容。
@@ -517,9 +828,11 @@ function ExternalProviderBody({ destination, provider }: { destination: External
             放进去会让切 Tab 时连带重建，且结构上多一层 gap。 */}
         <Tabs value={usageView} onValueChange={(value) => setUsageView(value as typeof usageView)}>
           <TabsList className="mb-4">
-            <TabsTrigger value="trend">{t("externalPlatforms.usage.view.trend")}</TabsTrigger>
-            <TabsTrigger value="requests">{t("externalPlatforms.usage.requestsTitle")}</TabsTrigger>
-            <TabsTrigger value="samples">{t("externalPlatforms.usage.samples")}</TabsTrigger>
+            <TabsTrigger value="trend">{t("externalPlatforms.usage.tab.trend")}</TabsTrigger>
+            <TabsTrigger value="models">{t("externalPlatforms.usage.tab.models")}</TabsTrigger>
+            <TabsTrigger value="requests">{t("externalPlatforms.usage.tab.requests")}</TabsTrigger>
+            <TabsTrigger value="keys">{t("externalPlatforms.usage.tab.keys")}</TabsTrigger>
+            <TabsTrigger value="credits">{t("externalPlatforms.usage.tab.credits")}</TabsTrigger>
           </TabsList>
           <ViewParamBar
             viewWindow={viewWindow}
@@ -529,54 +842,101 @@ function ExternalProviderBody({ destination, provider }: { destination: External
             canMergeScopes={false}
             className="mb-4"
           />
-          <StatTiles tiles={usageTiles} ariaLabel={t("externalPlatforms.usage.title", { provider: productName })} />
-        {accountError ? <ExternalPageError message={accountError} onRetry={() => void runRefresh(() => reload())} /> : null}
-        {requestUsageError ? <ExternalPageError message={requestUsageError} onRetry={() => void refreshRequestUsage()} /> : null}
+          {accountError ? <ExternalPageError message={accountError} onRetry={() => void runRefresh(() => reload())} /> : null}
+          {requestUsageError ? <ExternalPageError message={requestUsageError} onRetry={() => void refreshRequestUsage()} /> : null}
           <TabsContent value="trend">
-            <Card className="gap-0 overflow-hidden py-0">
-              <div className="border-b border-border/60 px-5 py-3"><h2 className="text-sm font-semibold">{t("externalPlatforms.usage.view.trend")}</h2><p className="mt-0.5 text-[11.5px] text-muted-foreground">{t("externalPlatforms.usage.sampleNote")}</p></div>
-              <div className="px-5 py-4">{loading ? <div className="space-y-2" aria-busy="true"><Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-2/3" /></div> : points.length ? <CreditBalanceArea points={points} /> : <EmptyState icon={Coins} title={t("externalPlatforms.usage.noSamples")} description={t("externalPlatforms.usage.noHistory")} action={accountShortcut} />}</div>
-            </Card>
+            <ExternalUsageTrend
+              accounts={accounts}
+              requests={requestUsage}
+              points={points}
+              window={viewWindow}
+              loading={loading || requestUsageLoading}
+              onRefresh={refreshAll}
+              onGoAccounts={() => navigate(`/s/${scope}/accounts`)}
+            />
+          </TabsContent>
+          <TabsContent value="models">
+            <ExternalUsageModels
+              requests={requestUsage}
+              window={viewWindow}
+              loading={requestUsageLoading}
+              onRefresh={refreshAll}
+              onGoGateway={() => navigate(`/s/${scope}/gateway`)}
+            />
           </TabsContent>
           <TabsContent value="requests">
             <Card className="gap-0 overflow-hidden py-0">
-              <div className="flex items-center gap-3 border-b border-border/60 px-5 py-3"><div className="min-w-0 grow"><h2 className="text-sm font-semibold">{t("externalPlatforms.usage.requestsTitle")}</h2><p className="mt-0.5 text-[11.5px] text-muted-foreground">{t("externalPlatforms.usage.requestsNote")}</p></div><Button size="sm" variant="outline" onClick={() => void refreshRequestUsage()} disabled={requestUsageLoading}>{requestUsageLoading ? <Loader2 className="animate-spin" /> : <RefreshCw />}{t("wbStats.externalCredit.refresh")}</Button></div>
-              <div className="px-5 py-4">{requestUsageLoading ? <div className="space-y-2" aria-busy="true"><Skeleton className="h-12 w-full" /><Skeleton className="h-12 w-full" /></div> : filteredRequests.length ? <div className="max-h-96 divide-y rounded-lg border">{filteredRequests.map((row) => <div key={row.id} className="grid gap-1 px-3 py-2.5 text-xs sm:grid-cols-[1fr_auto_auto]"><span className="truncate font-mono">{row.model} · {row.protocol}</span><span className={row.status >= 400 ? "text-destructive" : "text-muted-foreground"}>HTTP {row.status}</span><span className="text-muted-foreground">{row.inputTokens != null || row.outputTokens != null ? `${row.inputTokens ?? 0} + ${row.outputTokens ?? 0} tokens` : row.totalTokens != null ? `${row.totalTokens} tokens` : "—"}</span><span className="text-muted-foreground sm:col-span-3">{new Date(row.completedAt).toLocaleString()}</span></div>)}</div> : <EmptyState icon={PlugZap} title={t("externalPlatforms.usage.noRequests")} description={t("externalPlatforms.usage.requestsNote")} />}</div>
+              <div className="flex items-center gap-3 border-b border-border/60 px-5 py-3">
+                <div className="min-w-0 grow">
+                  <h2 className="text-sm font-semibold">{t("externalPlatforms.usage.requestsTitle")}</h2>
+                  <p className="mt-0.5 text-[11.5px] text-muted-foreground">{t("externalPlatforms.usage.requestsNote")}</p>
+                </div>
+                <Button size="sm" variant="outline" onClick={() => void refreshRequestUsage()} disabled={requestUsageLoading}>
+                  {requestUsageLoading ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+                  {t("wbStats.externalCredit.refresh")}
+                </Button>
+              </div>
+              <div className="px-5 py-4">
+                {requestUsageLoading ? (
+                  <div className="space-y-2" aria-busy="true"><Skeleton className="h-12 w-full" /><Skeleton className="h-12 w-full" /></div>
+                ) : filteredRequests.length ? (
+                  <ExternalRequestLogTable rows={filteredRequests} />
+                ) : (
+                  <EmptyState icon={PlugZap} title={t("externalPlatforms.usage.noRequests")} description={t("externalPlatforms.usage.requestsNote")} />
+                )}
+              </div>
             </Card>
           </TabsContent>
-          <TabsContent value="samples">
-            <Card className="gap-0 overflow-hidden py-0">
-              <div className="border-b border-border/60 px-5 py-3"><h2 className="text-sm font-semibold">{t("externalPlatforms.usage.samples")}</h2><p className="mt-0.5 text-[11.5px] text-muted-foreground">{t("externalPlatforms.usage.sampleNote")}</p></div>
-              <div className="px-5 py-4">{history.length ? <div className="max-h-96 divide-y rounded-lg border">{history.map((sample) => { const previous = previousBySample.get(`${sample.accountId}-${sample.sampledAt}`) ?? null; const delta = previous ? sample.remaining - previous.remaining : null; return <div key={`${sample.accountId}-${sample.sampledAt}`} className="grid gap-1 px-3 py-2.5 text-xs sm:grid-cols-[1fr_auto_auto] sm:items-center sm:gap-4"><span className="truncate">{sample.name}</span><span className="tabular-nums font-medium">{formatCredits(sample.remaining)} {t(PROVIDER_DETAILS[provider].unit)}</span><span className="text-muted-foreground">{delta == null ? "—" : `${t("externalPlatforms.usage.delta")}: ${delta > 0 ? "+" : ""}${formatCredits(delta)}`} · {new Date(sample.sampledAt).toLocaleString()}</span></div>; })}</div> : <EmptyState icon={RefreshCw} title={t("externalPlatforms.usage.noSamples")} description={t("externalPlatforms.usage.sampleNote")} />}</div>
-            </Card>
+          <TabsContent value="keys">
+            <ExternalUsageKeys
+              gateway={gateway}
+              requests={requestUsage}
+              window={viewWindow}
+              keyBusy={keyBusy}
+              onRotate={() => void rotateGatewayKey()}
+            />
+          </TabsContent>
+          <TabsContent value="credits">
+            <ExternalUsageCredits
+              accounts={accounts}
+              checkin={checkinSnapshot}
+              samples={samples}
+              points={points}
+              window={viewWindow}
+              loading={loading}
+              onRefresh={refreshAll}
+              onGoAccounts={() => navigate(`/s/${scope}/accounts`)}
+            />
           </TabsContent>
         </Tabs>
       </div>
     );
   } else {
-    const currentIds = new Set(accounts.map((account) => account.id));
-    const overviewSamples = samples.filter((sample) => currentIds.has(sample.accountId));
-    const byDay = new Map<string, Map<string, (typeof overviewSamples)[number]>>();
-    for (const sample of overviewSamples) {
-      const day = new Date(sample.sampledAt).toLocaleDateString();
-      const perAccount = byDay.get(day) ?? new Map();
-      const previous = perAccount.get(sample.accountId);
-      if (!previous || previous.sampledAt < sample.sampledAt) perAccount.set(sample.accountId, sample);
-      byDay.set(day, perAccount);
+    /* 概览的图表与 WorkBuddy 同一张 `TokenTrendCard`：近 14 天逐日 token。
+       外部平台只有网关请求，因此只填 `gateway` 序列；失败请求不计 token。 */
+    const overviewWindow: UsageWindow = { kind: "preset", days: 14 };
+    const overviewPoints = new Map<string, { total: number; records: number }>();
+    for (const row of requestUsage) {
+      if (row.status >= 400 || !inUsageWindow(row.completedAt, overviewWindow)) continue;
+      const key = dateKey(new Date(row.completedAt));
+      const point = overviewPoints.get(key) ?? { total: 0, records: 0 };
+      point.total += requestTokens(row) ?? 0;
+      point.records += 1;
+      overviewPoints.set(key, point);
     }
-    const trendRows = [...byDay.entries()].slice(-14).map(([label, perAccount]) => ({
-      label,
-      value: [...perAccount.values()].reduce((sum, sample) => sum + sample.remaining, 0),
+    const overviewDays: OverviewDay[] = usageWindowKeys(overviewWindow).map((key) => ({
+      key,
+      client: null,
+      gateway: overviewPoints.get(key) ?? null,
     }));
-    const trendValues = trendRows.map((row) => row.value);
-    const trendMin = Math.min(...trendValues);
-    const trendMax = Math.max(...trendValues);
-    const trendBaseline = trendRows.length ? trendMin - Math.max((trendMax - trendMin) * 0.35, Math.abs(trendMin) * 0.01, 1) : 0;
-    const trendPoints: BalancePoint[] = trendRows.map((row) => ({ ...row, baseline: trendBaseline }));
     const lowAccounts = accounts.filter(isLow);
     const erroredAccounts = accounts.filter((account) => account.error);
+    const uncheckedAccounts = provider === "doubao" && checkinSnapshot
+      ? checkinSnapshot.accounts.filter((account) => !account.checkedInToday)
+      : [];
     const attentionCount = (accounts.length === 0 && !loading && !accountError ? 1 : 0)
-      + lowAccounts.length + erroredAccounts.length + (accountError ? 1 : 0) + (gatewayError ? 1 : 0);
+      + lowAccounts.length + erroredAccounts.length + uncheckedAccounts.length
+      + (accountError ? 1 : 0) + (gatewayError ? 1 : 0);
     /* 与 WorkBuddy 概览同一套 tile 语言：`hint` 说明派生关系、`title` 解释口径、
        `tone` 表达好坏（低余额 / 有错误账号用 warn），而不是只有四个裸数字。 */
     const tiles = [
@@ -609,6 +969,19 @@ function ExternalProviderBody({ destination, provider }: { destination: External
         hint: lastUpdated ? undefined : t("externalPlatforms.overview.neverUpdated"),
       },
     ];
+    const coreRows = CORE_SCOPES.filter((candidate) => candidate !== scope && visibleScopes.includes(candidate));
+    const siblingRows = (["doubao", "loomy", "raccoon"] as const)
+      .filter((candidate) => candidate !== provider)
+      .map((candidate) => {
+        const list = siblingAccounts[candidate] ?? [];
+        const known = list.filter((account) => account.remaining != null);
+        return {
+          provider: candidate,
+          scope: scopeOf(candidate, "cn"),
+          count: list.length,
+          balance: known.length ? known.reduce((sum, account) => sum + (account.remaining ?? 0), 0) : null,
+        };
+      });
     content = (
       <div className="space-y-5">
         <Card className="gap-0 overflow-hidden py-0">
@@ -622,6 +995,7 @@ function ExternalProviderBody({ destination, provider }: { destination: External
               : <div className="divide-y">
                 {accounts.length === 0 && !accountError ? <div className="flex flex-wrap items-center gap-3 px-5 py-3"><div className="min-w-0 grow"><p className="text-[12.5px] font-[550]">{t("externalPlatforms.overview.noAccountsTitle")}</p><p className="mt-0.5 text-[11.5px] text-muted-foreground">{t("externalPlatforms.overview.noAccountsDescription")}</p></div><Button size="sm" onClick={() => navigate(`/s/${scope}/accounts`)}>{t("externalPlatforms.overview.addAccount")}</Button></div> : null}
                 {accountError ? <div className="flex flex-wrap items-center gap-3 px-5 py-3"><AlertTriangle className="size-4 shrink-0 text-destructive" /><div className="min-w-0 grow"><p className="text-[12.5px] font-[550]">{t("externalPlatforms.overview.refreshFailed")}</p><p className="mt-0.5 break-words text-[11.5px] text-destructive">{accountError}</p></div><Button size="sm" variant="outline" onClick={() => void runRefresh(() => reload())}>{t("wbStats.gateway.retry")}</Button></div> : null}
+                {uncheckedAccounts.length ? <div className="flex flex-wrap items-center gap-3 px-5 py-3"><CalendarCheck className="size-4 shrink-0 text-amber-600" /><div className="min-w-0 grow"><p className="text-[12.5px] font-[550]">{t("externalPlatforms.overview.uncheckedTitle", { n: uncheckedAccounts.length })}</p><p className="mt-0.5 text-[11.5px] text-muted-foreground">{t("externalPlatforms.overview.uncheckedDesc")}</p></div><Button size="sm" variant="outline" onClick={() => void checkinAllPending()} disabled={checkinPendingBusy || checkinSnapshotLoading}>{checkinPendingBusy ? <Loader2 className="animate-spin" /> : <CalendarCheck />}{t("externalPlatforms.overview.checkinAll")}</Button></div> : null}
                 {erroredAccounts.map((account) => <div key={`error-${account.id}`} className="flex flex-wrap items-center gap-3 px-5 py-3"><AlertTriangle className="size-4 shrink-0 text-destructive" /><div className="min-w-0 grow"><p className="text-[12.5px] font-[550]">{account.name}</p><p className="mt-0.5 break-words text-[11.5px] text-destructive">{account.error}</p></div><Button size="sm" variant="outline" onClick={() => void runRefresh(refresh)}>{t("wbStats.externalCredit.refresh")}</Button></div>)}
                 {lowAccounts.map((account) => <div key={`low-${account.id}`} className="flex flex-wrap items-center gap-3 px-5 py-3"><AlertTriangle className="size-4 shrink-0 text-amber-600" /><div className="min-w-0 grow"><p className="text-[12.5px] font-[550]">{t("externalPlatforms.overview.lowBalanceTitle", { account: account.name })}</p><p className="mt-0.5 text-[11.5px] text-muted-foreground">{formatCredits(account.remaining ?? 0)} / {formatCredits(settings.lowBalanceThreshold)} {t(PROVIDER_DETAILS[provider].unit)}</p></div><Button size="sm" variant="outline" onClick={() => navigate(`/s/${scope}/accounts`)}>{t("externalPlatforms.overview.manageAccount")}</Button></div>)}
                 {gatewayError ? <div className="flex flex-wrap items-center gap-3 px-5 py-3"><AlertTriangle className="size-4 shrink-0 text-destructive" /><div className="min-w-0 grow"><p className="text-[12.5px] font-[550]">{t("externalPlatforms.overview.gatewayUnavailable")}</p><p className="mt-0.5 break-words text-[11.5px] text-destructive">{gatewayError}</p></div><Button size="sm" variant="outline" onClick={() => void refreshGateway()}>{t("wbStats.gateway.retry")}</Button></div> : null}
@@ -631,18 +1005,75 @@ function ExternalProviderBody({ destination, provider }: { destination: External
         {/* 主区 + 侧栏：用原型 `.split`（`[data-split-layout]`，gap 22px、900px 转纵向），
             与网关 / 设置两页同一份版式，而不是各写一套 `lg:` 断点。 */}
         <div data-split-layout className="min-w-0">
-          <section className="min-w-0 flex-1">
-            <Card className="gap-0 overflow-hidden py-0">
-              <div className="flex items-center gap-3 border-b border-border/60 px-5 py-3"><div className="min-w-0"><h2 className="text-sm font-semibold">{t("externalPlatforms.overview.trendTitle")}</h2><p className="mt-0.5 text-[11.5px] text-muted-foreground">{t("externalPlatforms.overview.trendNote")}</p></div><div className="grow" /><Button size="sm" variant="ghost" onClick={() => navigate(`/s/${scope}/usage`)}>{t("externalPlatforms.overview.viewUsage")}</Button></div>
-              <div className="px-5 py-4">{trendPoints.length ? <CreditBalanceArea points={trendPoints} /> : <EmptyState icon={RefreshCw} title={t("externalPlatforms.overview.noTrend")} description={t("externalPlatforms.overview.noTrendDescription")} action={<Button size="sm" variant="outline" onClick={() => void runRefresh(refresh)} disabled={refreshing || loading}>{t("wbStats.externalCredit.refresh")}</Button>} />}</div>
-            </Card>
+          <section className="min-w-0 flex-1 space-y-4">
+            {provider === "doubao" ? <DoubaoCheckinCard onAccountsChanged={() => { void reload(); void refreshCheckinSnapshot(); }} /> : null}
+            <TokenTrendCard days={overviewDays} usageHref={`/s/${scope}/usage`} />
           </section>
           <aside className="flex w-full flex-col gap-4 lg:w-[290px] lg:shrink-0">
-            <Card className="gap-0 overflow-hidden py-0">
-              <div className="flex items-center border-b border-border/60 px-5 py-3"><h2 className="text-sm font-semibold">{t("externalPlatforms.overview.accountsSummary")}</h2><div className="grow" /><Button size="sm" variant="ghost" onClick={() => navigate(`/s/${scope}/accounts`)}>{t("nav.accounts")}</Button></div>
-              {loading ? <div className="space-y-2 p-3" aria-busy="true"><Skeleton className="h-8 w-full" /><Skeleton className="h-8 w-full" /></div> : accounts.length ? <div className="divide-y">{accounts.slice(0, 5).map((account) => <div key={account.id} className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs"><span className="flex min-w-0 items-center gap-2 truncate">{isLow(account) ? <AlertTriangle className="size-3.5 shrink-0 text-amber-500" /> : null}{account.name}</span><span className="shrink-0 tabular-nums font-medium">{account.remaining == null ? "—" : `${formatCredits(account.remaining)} ${account.unit ?? t(PROVIDER_DETAILS[provider].unit)}`}</span></div>)}</div> : <EmptyState icon={Users} title={t("wbStats.externalCredit.empty")} description={t("externalPlatforms.overview.description")} action={accountShortcut} />}
+            {/* 与 WorkBuddy 概览同一张「其他作用域」卡：外部平台 + 核心平台一眼看全，点击即切。 */}
+            <Card className="gap-0 py-0">
+              <div className="border-b border-border/60 px-5 py-3">
+                <span className="text-sm font-semibold">{t("externalPlatforms.overview.otherScopes")}</span>
+              </div>
+              <div className="flex flex-col gap-0.5 p-2">
+                {siblingRows.map((row) => (
+                  <button
+                    key={row.provider}
+                    type="button"
+                    onClick={() => goScope(row.scope)}
+                    className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/40"
+                  >
+                    <ScopeMark product={row.provider} size={28} className="rounded-[9px]" />
+                    <span className="flex min-w-0 flex-1 flex-col leading-tight">
+                      <span className="truncate text-[12.5px] font-medium">{t(platformDescriptor(row.provider).labelKey)}</span>
+                      <span className="truncate text-[11px] text-muted-foreground">
+                        {row.count === 0
+                          ? t("externalPlatforms.overview.otherScopeEmpty")
+                          : `${t("externalPlatforms.overview.otherScopeAccounts", { n: row.count })}${row.balance == null ? "" : ` · ${t("externalPlatforms.overview.otherScopeBalance", { balance: formatCredits(row.balance) })}`}`}
+                      </span>
+                    </span>
+                  </button>
+                ))}
+                {coreRows.map((candidate) => {
+                  const status = statuses[candidate];
+                  const sub = status.loggedInName
+                    ? t("wbOverview.otherScopes.loggedIn", { name: status.loggedInName, n: status.accountCount })
+                    : t(status.installed ? "wbOverview.otherScopes.loggedOut" : "wbOverview.otherScopes.missing", { n: status.accountCount });
+                  return (
+                    <button
+                      key={candidate}
+                      type="button"
+                      onClick={() => goScope(candidate)}
+                      className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left outline-none transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring/40"
+                    >
+                      <ScopeMark product={scopeParts(candidate).product} size={28} className="rounded-[9px]" />
+                      <span className="flex min-w-0 flex-1 flex-col leading-tight">
+                        <span className="truncate text-[12.5px] font-medium">{scopeLabel(t, candidate)}</span>
+                        <span className="truncate text-[11px] text-muted-foreground">{sub}</span>
+                      </span>
+                      <RunPill status={status} compact />
+                    </button>
+                  );
+                })}
+              </div>
             </Card>
-            <Card className="gap-0 overflow-hidden py-0"><div className="border-b border-border/60 px-5 py-3"><h2 className="text-sm font-semibold">{t("externalPlatforms.overview.capabilities")}</h2></div><div className="flex flex-wrap gap-1.5 p-3">{[t("externalPlatforms.overview.capability.credits"), t("externalPlatforms.overview.capability.gateway"), t("externalPlatforms.overview.capability.requestLog")].map((label) => <span key={label} className="rounded-md border bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground">{label}</span>)}</div></Card>
+            {/* 能力：与 WorkBuddy 一样从注册表读，不再手写一份（否则新增能力两边漂移）。 */}
+            <Card className="gap-0 overflow-hidden py-0">
+              <div className="border-b border-border/60 px-5 py-3">
+                <h2 className="text-sm font-semibold">{t("externalPlatforms.overview.capabilities")}</h2>
+              </div>
+              <div className="flex flex-wrap gap-1.5 px-5 py-4">
+                {platformDescriptor(product).capabilities.map((capability) => (
+                  <Badge
+                    key={capability}
+                    variant="outline"
+                    className="border-primary/30 bg-primary/15 font-normal text-primary"
+                  >
+                    {t(CAPABILITY_LABEL_KEY[capability])}
+                  </Badge>
+                ))}
+              </div>
+            </Card>
           </aside>
         </div>
       </div>

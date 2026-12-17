@@ -35,9 +35,10 @@ pub use entry::{CoolKind, CostTier, ModelCooldown, ModelCost, PoolEntry};
 pub use entry_like::PoolEntryLike;
 pub use gate::{GateBlock, GatePhase, ModelGate, ModelGates};
 pub use pick::{
-    model_cooling_until, no_exclusions, parse_preferred, pick, pick_with_preference, weight_of,
-    weight_of_model, PickInput, PickMode, PickPolicy, PREFERRED_AUTO, PREFERRED_MAX_CREDITS,
-    PREFERRED_RANDOM, SHORTLIST_SIZE,
+    model_cooling_until, no_exclusions, parse_preferred, pick, pick_with_preference,
+    pick_with_soft_preference, weight_of, weight_of_model, PickInput, PickMode, PickPolicy,
+    PREFERRED_AUTO, PREFERRED_MAX_CREDITS, PREFERRED_RANDOM, PREFERRED_SEQUENTIAL, SHORTLIST_SIZE,
+    SOFT_PREFERENCE_OVERRIDE_MARGIN,
 };
 
 /// 池内账号的归属域标记（与 core 的 `Region` 解耦，避免循环依赖）。
@@ -81,6 +82,14 @@ pub struct PoolSummary {
     pub available: usize,
     pub cooling: usize,
     pub disabled: usize,
+    /// **凭据已失效**（`needs_relogin`）的账号数（issue #297，互斥态）。
+    ///
+    /// 与 `disabled` 分开计：处置不同 —— 这个要**重新登录**，那个要么等三振计数
+    /// 自然归零、要么人工恢复；混在一起会让用户按「启用」去找出口，找不到。
+    ///
+    /// 不变量：`available + cooling + disabled + needs_relogin + expired +
+    /// zero_credits + excluded == total`。
+    pub needs_relogin: usize,
     pub expired: usize,
     pub zero_credits: usize,
     /// **用户显式排除**的账号数（2026-10-17 新增，互斥第六态）。
@@ -92,7 +101,8 @@ pub struct PoolSummary {
     /// 卡片就会说「4 可用」，而实际只有 3 个能被选中 —— **数字与事实不符**。
     /// 因此它必须从 `available` 里扣掉，既然扣掉了就已经是互斥态。
     ///
-    /// 不变量：`available + cooling + disabled + expired + zero_credits + excluded == total`。
+    /// 不变量：`available + cooling + disabled + needs_relogin + expired +
+    /// zero_credits + excluded == total`。
     pub excluded: usize,
     /// **状态可用、但在途已满**的账号数（**正交计数，已计入** `available`，2026-10-17 新增）。
     ///
@@ -158,9 +168,11 @@ pub struct PoolConfig {
     pub expiring_weight: f64,
     /// 「到期紧迫度」独立因子的权重。
     ///
-    /// 默认 `0.0` = 不启用 —— WorkBuddy 的紧迫度已由 `expiring_weight` 表达，
-    /// 引入该字段前后它的选号结果逐字一致。需要「按积分到期时间择优」的产品线
-    /// （如 Trae）在自己的策略里覆写，见 [`crate::pool::PickPolicy::expiry_urgency_weight`]。
+    /// 默认 `50.0`（2026-12-14 起；此前是 `0.0`）。`50.0` 是「必须压过积分项」
+    /// 推出来的量级：积分项上限 10.0、快过期占比项上限 8.0，而「1 分钟后到期 vs
+    /// 1 天后到期」的紧迫度差约 0.44 ⇒ 需要 ≳ 40 才能稳定压过。见 issue #286。
+    ///
+    /// 传给别的产品线时按各自语义覆写，见 [`crate::pool::PickPolicy::expiry_urgency_weight`]。
     pub expiry_urgency_weight: f64,
     /// 是否走严格择优（跳过加权抽签）。
     ///
@@ -296,7 +308,7 @@ impl Default for PoolConfig {
             soft_rate_ms: 600 * 1000,
             soft_rate_max_ms: entry::DEFAULT_SOFT_RATE_MAX_MS,
             expiring_weight: 8.0,
-            expiry_urgency_weight: 0.0,
+            expiry_urgency_weight: 50.0,
             deterministic: false,
             min_pick_gap_ms: 100,
             model_cost_ttl_ms: 6 * 60 * 60 * 1000,
@@ -796,7 +808,9 @@ pub fn classify_event(status: u16, body: &str) -> UpstreamEvent {
     if status == 401 || status == 403 {
         return UpstreamEvent::AuthRejected;
     }
-    if status >= 500 {
+    // status == 0 表示传输层失败（如连接复位 / DNS / TLS 错误，未收到上游 HTTP 状态码），
+    // 不能落入 UpstreamEvent::Client 误判为「4xx 调用方错误（不换号）」。
+    if status == 0 || status >= 500 {
         return UpstreamEvent::Server;
     }
     UpstreamEvent::Client
@@ -810,6 +824,12 @@ struct PersistedEntry {
     nickname: String,
     credits: i64,
     credits_expiring: i64,
+    /// 最近到期时刻（epoch 毫秒）。`#[serde(default)]` 让旧池文件照常读入
+    /// （缺这个键 ⇒ `None` ⇒ 紧迫度为 0，行为与改造前一致）。
+    soonest_expire_at_ms: Option<i64>,
+    /// 凭据是否已失效（`needs_relogin`，issue #297）。`#[serde(default)]` 让旧池文件
+    /// 照常读入（缺键 ⇒ false ⇒ 行为与改造前一致，等下一次 `sync_accounts` 纠正）。
+    needs_relogin: bool,
     credits_refreshed_ms: i64,
     disabled: bool,
     reason: String,
@@ -835,6 +855,8 @@ impl Default for PersistedEntry {
             nickname: String::new(),
             credits: 0,
             credits_expiring: 0,
+            soonest_expire_at_ms: None,
+            needs_relogin: false,
             credits_refreshed_ms: 0,
             disabled: false,
             reason: String::new(),
@@ -1081,7 +1103,24 @@ impl Pool {
                 .get("nickname")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            // ★ issue #297：账号库早就落了 `needs_relogin`（refresh token 被吊销 /
+            //   12153），但池条目过去只同步 uid / realm / nickname ⇒ 凭据已死的号
+            //   在浅冷却到期后又变回「可路由」。这里把它一起同步，选号按它硬过滤。
+            let needs_relogin = account.get("needs_relogin").and_then(Value::as_bool) == Some(true);
             self.upsert(uid, realm, nickname);
+            let mut flipped = false;
+            if let Some(entry) = self.entries.get_mut(uid) {
+                if entry.needs_relogin != needs_relogin {
+                    entry.needs_relogin = needs_relogin;
+                    flipped = true;
+                }
+            }
+            // 只有**变化**才标脏：`sync_accounts` 每次状态查询都会跑，无脑标脏会把
+            // 池文件变成每秒一写。翻错过一次（旗标被清）也必须落盘，否则重启后
+            // 又回到「已知失效却不记得」的状态。
+            if flipped {
+                self.dirty = true;
+            }
         }
 
         let Some(realm) = realm else { return };
@@ -1134,12 +1173,36 @@ impl Pool {
     }
 
     /// 写入积分明细（`credits` 与「快过期」子集）。
+    ///
+    /// 不碰 `soonest_expire_at_ms`：只有拿到上游 `soonestExpireAt` 的调用方才该改写它
+    /// （见 [`Self::set_credits_with_expiry`]），旧调用点保持既有行为。
     pub fn set_credits(&mut self, uid: &str, credits: i64, expiring: i64) {
         let Some(entry) = self.entries.get_mut(uid) else {
             return;
         };
         entry.credits = credits.max(0);
         entry.credits_expiring = expiring.clamp(0, entry.credits);
+        self.dirty = true;
+    }
+
+    /// 写入积分明细**与最近到期时刻**（一次余额刷新的完整读数）。
+    ///
+    /// `soonest_expire_at_ms` 是 epoch 毫秒；`None` 表示这次读数没有到期信息
+    /// （上游未给 / 全部积分包已过期之外无可统计项），此时**清掉**旧值 ——
+    /// 让「过期信息消失」与「余额更新」保持同源，不留下上一轮的陈旧时刻。
+    pub fn set_credits_with_expiry(
+        &mut self,
+        uid: &str,
+        credits: i64,
+        expiring: i64,
+        soonest_expire_at_ms: Option<i64>,
+    ) {
+        let Some(entry) = self.entries.get_mut(uid) else {
+            return;
+        };
+        entry.credits = credits.max(0);
+        entry.credits_expiring = expiring.clamp(0, entry.credits);
+        entry.soonest_expire_at_ms = soonest_expire_at_ms.filter(|value| *value > 0);
         self.dirty = true;
     }
 
@@ -1380,6 +1443,9 @@ impl Pool {
     /// `allowed` 是**本密钥的允许名单**（issue #76；`None` = 全部账号）——
     /// 与 `excluded` 同层，来源不同（一个是全局排除，一个是这一把 Key 的授权范围）；
     /// `mode` 只决定「在合格候选里挑谁」（加权 / 积分择优 / 随机）。
+    ///
+    /// ⚠️ 本方法是**硬偏好**（用户显式「指定账号」）。会话粘性走
+    /// [`Self::pick_account_sticky`] —— 两者判据不同，别把粘性塞进来（issue #286 S2）。
     pub fn pick_account(
         &mut self,
         now_ms: i64,
@@ -1394,6 +1460,48 @@ impl Pool {
         // 传空串也是合法的（= 不做验证归属，等于关掉本请求的验证串行化）；
         // 生产路径一律传真实的 tag，测试里可以传 `"test"`。
         owner: &str,
+    ) -> Option<String> {
+        self.pick_account_impl(
+            now_ms, realm, model, tried, mode, seed, preferred, allowed, owner, false,
+        )
+    }
+
+    /// **会话粘性**版选号（issue #286 S2）：粘性号可用时通常仍粘住，但当**另一个可用
+    /// 号显著更临期**（`expiry_urgency` 差值 ≥
+    /// [`pick::SOFT_PREFERENCE_OVERRIDE_MARGIN`]）时放弃粘性、走完整权重。
+    ///
+    /// 不传 `preferred` 时与 [`Self::pick_account`] 完全等价。
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_account_sticky(
+        &mut self,
+        now_ms: i64,
+        realm: Option<RealmTag>,
+        model: &str,
+        tried: &HashSet<String>,
+        mode: PickMode,
+        seed: u64,
+        preferred: Option<&str>,
+        allowed: Option<&HashSet<String>>,
+        owner: &str,
+    ) -> Option<String> {
+        self.pick_account_impl(
+            now_ms, realm, model, tried, mode, seed, preferred, allowed, owner, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick_account_impl(
+        &mut self,
+        now_ms: i64,
+        realm: Option<RealmTag>,
+        model: &str,
+        tried: &HashSet<String>,
+        mode: PickMode,
+        seed: u64,
+        preferred: Option<&str>,
+        allowed: Option<&HashSet<String>>,
+        owner: &str,
+        soft_preference: bool,
     ) -> Option<String> {
         let policy = self.policy();
         // 与模型冷却同一处惰性清理：窗口外的失败记录与已关闸的条目不该无限增长。
@@ -1424,14 +1532,25 @@ impl Pool {
             mode,
             seed,
         };
-        let picked = pick_with_preference(
-            &mut self.entries,
-            &mut self.pick_seq,
-            &policy,
-            now_ms,
-            &input,
-            preferred,
-        );
+        let picked = if soft_preference {
+            pick::pick_with_soft_preference(
+                &mut self.entries,
+                &mut self.pick_seq,
+                &policy,
+                now_ms,
+                &input,
+                preferred,
+            )
+        } else {
+            pick_with_preference(
+                &mut self.entries,
+                &mut self.pick_seq,
+                &policy,
+                now_ms,
+                &input,
+                preferred,
+            )
+        };
         // 被选中且该格正在等验证 ⇒ 领票。写锁内执行，不存在与别的请求竞争。
         if let Some(uid) = picked.as_deref() {
             self.claim_verify_ticket(uid, model, now_ms, owner);
@@ -1993,6 +2112,7 @@ impl Pool {
             } else {
                 match entry.status_of(now_ms) {
                     "disabled" => summary.disabled += 1,
+                    "needs_relogin" => summary.needs_relogin += 1,
                     "cooling" => summary.cooling += 1,
                     // `expired` 本侧无判据（见 `PoolEntry::status_of`），恒为 0。
                     "no_credits" => summary.zero_credits += 1,
@@ -2064,7 +2184,9 @@ impl Pool {
                     status
                 };
                 let cooling = status == "cooling";
-                let reason_visible = cooling || entry.disabled;
+                // 凭据失效也要把具体原因（如 12153 revoked）显示出来：它和「冷却」
+                // 的处置完全不同（去重新登录，而不是等）。
+                let reason_visible = cooling || entry.disabled || status == "needs_relogin";
                 let cooldown_until = entry.expiry_ms();
                 // ★ 模型级冷却（`PoolEntry::model_cooldowns`）——**只收仍有效**的
                 // （`until_ms > now_ms`）。与 `cooldownUntil` 同理：冷却靠**墙钟**到期，
@@ -2158,6 +2280,9 @@ impl Pool {
                         .then(|| entry.reason.clone())
                         .filter(|reason| !reason.is_empty()),
                     "disabled": entry.disabled,
+                    // 凭据已失效（issue #297）：与 `disabled` 分开给，前端据此渲染
+                    // 「需重新登录」徽标而不是「已禁用」。
+                    "needsRelogin": entry.needs_relogin,
                     // 用户显式排除（硬约束：选号 / 兜底 / 偏好都跳过）。`excludedNote` 给 UI 展示原因。
                     "excluded": exclusion.is_some(),
                     "excludedNote": exclusion
@@ -2465,6 +2590,8 @@ fn persist_of(entry: &PoolEntry) -> PersistedEntry {
         nickname: entry.nickname.clone(),
         credits: entry.credits,
         credits_expiring: entry.credits_expiring,
+        soonest_expire_at_ms: entry.soonest_expire_at_ms,
+        needs_relogin: entry.needs_relogin,
         credits_refreshed_ms: entry.credits_refreshed_ms,
         disabled: entry.disabled,
         reason: entry.reason.clone(),
@@ -2499,7 +2626,15 @@ fn restore_entry(entry: &mut PoolEntry, persisted: PersistedEntry, now_ms: i64) 
     }
     entry.credits = persisted.credits.max(0);
     entry.credits_expiring = persisted.credits_expiring.clamp(0, entry.credits);
+    // 已过去的到期时刻没有意义（该笔积分已被刷新口径剔除）⇒ 归零，别让紧迫度
+    // 拿一个陈旧时刻去算（`expiry_urgency_ms` 对过去值返回 0，这里顺手清干净）。
+    entry.soonest_expire_at_ms = persisted
+        .soonest_expire_at_ms
+        .filter(|value| *value > now_ms);
     entry.credits_refreshed_ms = persisted.credits_refreshed_ms;
+    // ★ 凭据态随池文件恢复（issue #297）：重启后、下一次 `sync_accounts` 之前
+    //   也不该把一个已知失效的号放回候选。重新登录后由 sync 清旗标。
+    entry.needs_relogin = persisted.needs_relogin;
     entry.disabled = persisted.disabled;
     entry.reason = persisted.reason;
     entry.until_ms = persisted.until_ms;
@@ -2591,9 +2726,13 @@ mod tests {
     #[test]
     fn workbuddy_pick_policy_defaults_are_a_frozen_baseline() {
         let config = PoolConfig::default();
+        // ★ 2026-12-14（issue #286）**有意**把该值从 0.0 调到 50.0：
+        //   此前 WB 只靠 `expiring_weight`（已快过期的占比），「7 天后到期」与
+        //   「7 小时后到期」权重完全相同；上游 `soonestExpireAt` 一直是没人读的键。
+        //   50.0 的量级推导见字段文档。任何再改动都必须是有意识的，并同步本断言。
         assert_eq!(
-            config.expiry_urgency_weight, 0.0,
-            "WorkBuddy 基线：独立紧迫度因子默认必须为 0.0；Trae 须用 trae_pick_policy() 覆写，不得改默认值"
+            config.expiry_urgency_weight, 50.0,
+            "WorkBuddy 基线：临期紧迫度权重 = 50.0（压过积分项上限 10.0）"
         );
         assert!(
             !config.deterministic,
@@ -2604,7 +2743,7 @@ mod tests {
         let pool = Pool::new(PoolConfig::default());
         let policy = pool.policy();
         assert_eq!(
-            policy.expiry_urgency_weight, 0.0,
+            policy.expiry_urgency_weight, 50.0,
             "Pool::policy() 未把默认的 expiry_urgency_weight 透传"
         );
         assert!(
@@ -2660,6 +2799,13 @@ mod tests {
         );
         assert_eq!(classify_event(404, "not found"), UpstreamEvent::NotFound);
         assert_eq!(classify_event(503, "boom"), UpstreamEvent::Server);
+        assert_eq!(
+            classify_event(
+                0,
+                "transport error: Connection reset by peer (os error 104)"
+            ),
+            UpstreamEvent::Server
+        );
         assert_eq!(classify_event(400, "bad"), UpstreamEvent::Client);
         // ★ issue #100：401/403 = **凭据被拒**，不是「调用方错误」。
         //   变异：删掉 classify_event 里那条 401/403 分支 ⇒ 下面两条红，
@@ -3923,6 +4069,94 @@ mod tests {
         );
     }
 
+    /// ★ issue #297：凭据失效（`needs_relogin`）是**互斥第七态** —— 摘要单独计数，
+    /// 既不并入 `available`（选不到），也不并入 `disabled`（处置不同）。
+    ///
+    /// 反向对照：删掉 `summary_filtered` 里的 `"needs_relogin"` 分支 ⇒ 该号一态不占，
+    /// 最后那条「七态之和 == total」的断言必红（卡片上「2 个号」却数不出另一个是什么）。
+    #[test]
+    fn summary_counts_needs_relogin_as_its_own_state() {
+        let mut pool = Pool::new(PoolConfig::default());
+        pool.upsert("ok", Some(RealmTag::Cn), "正常");
+        pool.upsert("dead", Some(RealmTag::Cn), "凭据失效");
+        // 凭据态来自账号库（池自己不臆测），所以必须走一次 sync 才生效。
+        pool.sync_accounts(
+            &[
+                json!({"uid": "ok", "nickname": "正常"}),
+                json!({"uid": "dead", "nickname": "凭据失效", "needs_relogin": true}),
+            ],
+            Some(RealmTag::Cn),
+        );
+        for uid in ["ok", "dead"] {
+            pool.set_credits(uid, 100, 0);
+            pool.mark_credits_refreshed(uid, NOW);
+        }
+
+        let summary = pool.summary(NOW, Some(RealmTag::Cn));
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.needs_relogin, 1, "凭据失效单列一态");
+        assert_eq!(summary.disabled, 0, "不得混进「已禁用」：两者处置不同");
+        assert_eq!(summary.available, 1, "失效凭据不算可用");
+        assert_eq!(
+            summary.available
+                + summary.cooling
+                + summary.disabled
+                + summary.needs_relogin
+                + summary.expired
+                + summary.zero_credits
+                + summary.excluded,
+            summary.total,
+            "互斥七态之和必须等于 total"
+        );
+
+        // 重新登录 ⇒ 账号库清旗标 ⇒ 下一次 sync 立刻恢复可用（不需要「复活」）。
+        pool.sync_accounts(
+            &[
+                json!({"uid": "ok", "nickname": "正常"}),
+                json!({"uid": "dead", "nickname": "凭据失效", "needs_relogin": false}),
+            ],
+            Some(RealmTag::Cn),
+        );
+        let after = pool.summary(NOW, Some(RealmTag::Cn));
+        assert_eq!(after.needs_relogin, 0);
+        assert_eq!(after.available, 2, "清旗标后必须立刻回到可用");
+    }
+
+    /// ★ issue #297：逐账号行要把「凭据失效」与「已禁用」分开给，且带上具体原因。
+    ///
+    /// 前端 `account-pool-card` / 徽标按 `status == "needs_relogin"` 渲染
+    /// 「需重新登录」，按 `needsRelogin` 取布尔值；两处都得有，否则 UI 只能显示
+    /// 一个裸的「会话失效」，用户会去找「启用」按钮。
+    #[test]
+    fn status_list_separates_needs_relogin_from_disabled() {
+        let mut pool = Pool::new(PoolConfig::default());
+        pool.upsert("dead", Some(RealmTag::Cn), "凭据失效");
+        pool.sync_accounts(
+            &[json!({"uid": "dead", "needs_relogin": true})],
+            Some(RealmTag::Cn),
+        );
+        pool.set_credits("dead", 100, 0);
+        pool.mark_credits_refreshed("dead", NOW);
+
+        {
+            let entry = pool.entries.get_mut("dead").expect("条目");
+            assert_eq!(entry.status_of(NOW), "needs_relogin");
+            assert!(!entry.healthy(NOW), "失效凭据不得被判为健康");
+            // 账号库把具体原因（如 12153 revoked）记在 `reason` 上，管理面要能看见。
+            entry.reason = "12153 token revoked".to_string();
+        }
+
+        let object = pool.status_list(NOW)[0].as_object().expect("对象").clone();
+        assert_eq!(object["status"], json!("needs_relogin"));
+        assert_eq!(object["needsRelogin"], json!(true));
+        assert_eq!(object["disabled"], json!(false), "两态互斥，不得同时为真");
+        assert_eq!(
+            object["cooldownReason"],
+            json!("12153 token revoked"),
+            "失效原因必须显示出来（与冷却共用 `reason`，但门控不能把它藏掉）"
+        );
+    }
+
     /// 网关 `/status` 出口（`snapshot`）同样不得复述**已到期**的冷却残留。
     #[test]
     fn snapshot_drops_cooldown_fields_once_the_cooldown_expires() {
@@ -4079,6 +4313,32 @@ mod tests {
         assert_eq!(entry.fails, 0, "fails 不持久化，恢复即清零");
         assert_eq!(entry.in_flight, 0, "in_flight 不持久化");
         assert!(entry.model_cost.is_empty(), "账本不持久化（重启重学）");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// ★ issue #297：凭据态必须随池文件持久化。
+    ///
+    /// 重启后、下一次 `sync_accounts` 之前，池里只剩**磁盘上**的信息 —— 若这里不存
+    /// 「已失效」，网关会在刚启动的几秒内把一个已知死掉的凭据重新放进候选。
+    ///
+    /// 反向对照：删掉 `persist_of` / `restore_entry` 里的这一行 ⇒ 本用例必红。
+    #[test]
+    fn persistence_round_trips_needs_relogin() {
+        let path = temp_path("needs-relogin");
+        let mut pool = Pool::new(PoolConfig::default());
+        pool.upsert("dead", Some(RealmTag::Cn), "凭据失效");
+        pool.sync_accounts(
+            &[json!({"uid": "dead", "needs_relogin": true})],
+            Some(RealmTag::Cn),
+        );
+        pool.save(&path).expect("落盘");
+
+        let mut restored = Pool::new(PoolConfig::default());
+        restored.load(&path, NOW);
+        let entry = restored.get("dead").expect("条目");
+        assert!(entry.needs_relogin, "凭据失效必须随池文件恢复");
+        assert_eq!(entry.status_of(NOW), "needs_relogin");
 
         let _ = std::fs::remove_file(&path);
     }
@@ -4328,6 +4588,63 @@ mod tests {
             )
             .is_some(),
             "无偏好时行为不变"
+        );
+    }
+
+    /// ★ issue #286 S2：`pick_account_sticky`（会话粘性）与 `pick_account`（显式指定）
+    /// 在「另一个号显著更临期」时必须表现**不同** —— 这是两档偏好的接线验证。
+    ///
+    /// 反向对照：让 `pick_account_sticky` 直接转调 `pick_account` ⇒ 首条断言变 `sticky`，
+    /// 又回到 issue 报的「粘性绕过权重、临期额度放到过期」。
+    #[test]
+    fn sticky_pick_yields_to_a_significantly_more_urgent_account() {
+        let build = || {
+            let mut config = PoolConfig::default();
+            // 权重比较要可复现，否则「比例 ≈86%」会偶发翻车。
+            config.deterministic = true;
+            let mut pool = Pool::new(config);
+            pool.upsert("sticky", Some(RealmTag::Cn), "");
+            pool.upsert("urgent", Some(RealmTag::Cn), "");
+            pool.set_credits_with_expiry("sticky", 100, 0, Some(NOW + 365 * 86_400_000));
+            pool.set_credits_with_expiry("urgent", 100, 0, Some(NOW + 60_000));
+            for uid in ["sticky", "urgent"] {
+                pool.mark_credits_refreshed(uid, NOW);
+            }
+            pool
+        };
+
+        let mut soft = build();
+        assert_eq!(
+            soft.pick_account_sticky(
+                NOW,
+                Some(RealmTag::Cn),
+                "",
+                &HashSet::new(),
+                PickMode::Weighted,
+                1,
+                Some("sticky"),
+                None,
+                "test",
+            ),
+            Some("urgent".to_string()),
+            "粘性号只差「今年 vs 一分钟」时，必须让给更临期的号"
+        );
+
+        let mut hard = build();
+        assert_eq!(
+            hard.pick_account(
+                NOW,
+                Some(RealmTag::Cn),
+                "",
+                &HashSet::new(),
+                PickMode::Weighted,
+                1,
+                Some("sticky"),
+                None,
+                "test",
+            ),
+            Some("sticky".to_string()),
+            "显式「指定账号」是硬偏好，不得被到期紧迫度推翻"
         );
     }
 

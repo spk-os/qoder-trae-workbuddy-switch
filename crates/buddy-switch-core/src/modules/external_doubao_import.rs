@@ -65,18 +65,14 @@ pub fn profile_roots() -> Vec<PathBuf> {
     let home = dirs::home_dir();
     #[cfg(target_os = "macos")]
     if let Some(home) = &home {
-        roots.push(
-            home.join("Library")
-                .join("Application Support")
-                .join("Doubao")
-                .join("User Data"),
-        );
-        roots.push(
-            home.join("Library")
-                .join("Application Support")
-                .join("Doubao Desktop")
-                .join("User Data"),
-        );
+        let app_support = home.join("Library").join("Application Support");
+        // 当前 macOS 客户端（实测 2.40.x）直接把 Chromium profile 根目录当作
+        // `~/Library/Application Support/Doubao`，cookie 库在 `Default/Cookies`；
+        // 不再套一层 `User Data`。两种布局都保留，由 `find_cookie_db` 按 mtime 选。
+        roots.push(app_support.join("Doubao"));
+        roots.push(app_support.join("Doubao").join("User Data"));
+        roots.push(app_support.join("Doubao Desktop"));
+        roots.push(app_support.join("Doubao Desktop").join("User Data"));
     }
     #[cfg(target_os = "windows")]
     {
@@ -146,7 +142,15 @@ pub fn import() -> Value {
         return missing_install(candidates);
     };
     match read_cookies(&root, &db) {
-        Ok(cookie_header) => store_import(&db, &cookie_header, None, None),
+        // 同步入口不 await 上游：先用占位名入库，之后刷新会回填真实用户名
+        // （见 `external_credits::refresh_provider`）。
+        Ok(cookie_header) => store_import(
+            &db,
+            &cookie_header,
+            external_credits::DOUBAO_LOCAL_PLACEHOLDER,
+            None,
+            None,
+        ),
         Err(problem) => read_failure(&db, problem, candidates),
     }
 }
@@ -172,22 +176,36 @@ pub async fn import_verified() -> Value {
         Err(problem) => return read_failure(&db, problem, candidates),
     };
     match external_credits::probe_doubao_credential(&cookie_header).await {
-        Ok(remaining) => store_import(&db, &cookie_header, Some(remaining), None),
+        Ok(remaining) => {
+            let name = doubao_display_name(&cookie_header).await;
+            store_import(&db, &cookie_header, &name, Some(remaining), None)
+        }
         Err(error) if external_credits::is_credential_rejected(&error) => json!({
             "imported": false,
             "problem": "从本机客户端读到的登录态已失效（cookie 库里可能残留着上一个账号或已过期的会话）。\
-                        请先在豆包客户端里确认登录的是要用的账号（必要时退出重登），再点一次「从本机导入」；\
+                        请先在豆包客户端里确认登录的是要用的账号（必要时退出重登），再点一次「从客户端导入」；\
                         也可以改用「网页登录授权」。",
             "path": db.display().to_string(),
             "candidates": candidates,
         }),
-        Err(error) => store_import(
-            &db,
-            &cookie_header,
-            None,
-            Some(format!("已导入，但暂时无法验证余额：{error}")),
-        ),
+        Err(error) => {
+            let name = doubao_display_name(&cookie_header).await;
+            store_import(
+                &db,
+                &cookie_header,
+                &name,
+                None,
+                Some(format!("已导入，但暂时无法验证余额：{error}")),
+            )
+        }
     }
+}
+
+/// 落库用的显示名：优先上游用户名，读不到回落旧占位名（导入不能因为取不到名字失败）。
+async fn doubao_display_name(cookie_header: &str) -> String {
+    external_credits::fetch_doubao_username(cookie_header)
+        .await
+        .unwrap_or_else(|| external_credits::DOUBAO_LOCAL_PLACEHOLDER.to_string())
 }
 
 fn candidates() -> Vec<String> {
@@ -218,15 +236,15 @@ fn read_failure(db: &Path, problem: String, candidates: Vec<String>) -> Value {
 fn store_import(
     db: &Path,
     cookie_header: &str,
+    name: &str,
     remaining: Option<f64>,
     warning: Option<String>,
 ) -> Value {
-    const NAME: &str = "豆包（本机客户端）";
-    match external_credits::upsert_account_entry("doubao", NAME, cookie_header, "") {
+    match external_credits::upsert_account_entry("doubao", name, cookie_header, "") {
         Ok((id, created)) => json!({
             "imported": true,
             "accountId": id,
-            "name": NAME,
+            "name": name,
             "created": created,
             "remaining": remaining,
             "warning": warning,
@@ -433,15 +451,29 @@ mod tests {
 
     #[test]
     fn import_reports_missing_install_as_a_plain_state() {
-        // 走到「没找到」分支：不 panic、给出可读原因与候选清单。
-        let value = import();
-        if value.get("imported").and_then(Value::as_bool) != Some(true) {
-            assert!(value.get("problem").and_then(Value::as_str).is_some());
-            assert!(value
-                .get("candidates")
-                .and_then(Value::as_array)
-                .is_some_and(|list| !list.is_empty()));
-        }
+        // 只校验「没找到客户端」这一种返回形状：**不调 `import()`** ——
+        // 本机装了客户端时它会真的把登录态写进用户账号库（还会把显示名写回占位名），
+        // 测试不该有这种副作用。
+        let value = missing_install(candidates());
+        assert_eq!(value.get("imported").and_then(Value::as_bool), Some(false));
+        assert!(value.get("problem").and_then(Value::as_str).is_some());
+        assert!(value
+            .get("candidates")
+            .and_then(Value::as_array)
+            .is_some_and(|list| !list.is_empty()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_profile_roots_include_direct_application_support_dir() {
+        // 实测豆包桌面客户端 2.40.x 的 profile 根就是 `Application Support/Doubao`，
+        // 不套 `User Data`；漏掉它会让「从客户端导入」误报没有安装客户端。
+        let home = dirs::home_dir().expect("home dir");
+        let app_support = home.join("Library").join("Application Support");
+        let roots = profile_roots();
+        assert!(roots.contains(&app_support.join("Doubao")));
+        assert!(roots.contains(&app_support.join("Doubao").join("User Data")));
+        assert!(roots.contains(&app_support.join("Doubao Desktop")));
     }
 
     #[test]

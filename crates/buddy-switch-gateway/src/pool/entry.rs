@@ -155,10 +155,42 @@ pub struct PoolEntry {
     /// [`Pool::sync_accounts`]: crate::pool::Pool::sync_accounts
     pub present_in_store: bool,
 
+    /// 账号库里的凭据是否**已失效**（`accounts.json` 的 `needs_relogin`，issue #297）。
+    ///
+    /// ## 为什么选号必须认它
+    ///
+    /// 账号库早就落了 `needs_relogin`（refresh token 被吊销 / 12153 等），但池条目
+    /// 过去只同步 `uid / realm / nickname` ⇒ 一个凭据**永久失效**的号在 60 秒浅冷却
+    /// 到期后又变回「可路由」，被选中必然再失败一次（上游 401 → 对外 400 `client`
+    /// → 客户端判为不可重试，整轮中断）。摘要里它还显示「正常」，因为没有第二态。
+    ///
+    /// 现在由 [`Pool::sync_accounts`] 每次对齐时同步本标记，**选号 / 兜底探针 /
+    /// 状态与摘要一律按它硬过滤**：重新登录（旗标被清）之前不可路由。
+    ///
+    /// 与 [`Self::disabled`] 的分工：`disabled` 是本网关的治理结论（连续会话失效
+    /// 三振 / 人工禁用，可在池里恢复），本字段是**账号库的凭据事实** —— 只能靠
+    /// 重新登录清除，所以单列一态（`needs_relogin`），不混进「已禁用」。
+    ///
+    /// 持久化（`#[serde(default)]`）：重启后、下一次 `sync_accounts` 之前也不该
+    /// 立刻把已知失效的号重新放进候选。
+    ///
+    /// [`Pool::sync_accounts`]: crate::pool::Pool::sync_accounts
+    pub needs_relogin: bool,
+
     /// 可用积分总量。
     pub credits: i64,
     /// 其中「快过期」的子集（四因子之一）。
     pub credits_expiring: i64,
+    /// 余额中**最近**的一笔到期时刻（epoch 毫秒；`None` = 未知）。
+    ///
+    /// 来自上游 `credit_result.soonestExpireAt`（只统计**仍有余额**的积分包）。
+    /// 它不进展示层，只喂 [`PoolEntryLike::expiry_urgency`] —— 「同样有余额，
+    /// 先烧快过期的那笔」。与 [`Self::credits_expiring`] 互补：
+    /// 后者回答「**已经**快过期的有多少」，本字段回答「**还有多久**到期」。
+    ///
+    /// 不持久化也能工作，但持久化能让重启后的第一次选号就带着紧迫度，
+    /// 不必等 30 分钟一轮的余额刷新。
+    pub soonest_expire_at_ms: Option<i64>,
     /// 最近一次余额刷新时刻（毫秒；`0` = 从未取过）。
     ///
     /// 由后台余额刷新循环维护（见 [`crate::credits_refresh`]）：`0` 表示从未取过，
@@ -269,8 +301,13 @@ impl PoolEntry {
             // 新建即视为「账号库里有」：`upsert` 只会被 `sync_accounts`（拿着账号库快照）
             // 或测试调用，默认 false 会让任何没经过 sync 的路径静默变成不可选。
             present_in_store: true,
+            // 凭据态**没有默认可用的假设**：新建条目一律先视为有效，等 `sync_accounts`
+            // 用账号库快照纠正 —— 与 `present_in_store` 同一纪律（默认「失效」会让
+            // 任何没经过 sync 的路径静默变成不可选）。
+            needs_relogin: false,
             credits: 0,
             credits_expiring: 0,
+            soonest_expire_at_ms: None,
             credits_refreshed_ms: 0,
             success_count: 0,
             err_total: 0,
@@ -340,7 +377,12 @@ impl PoolEntry {
     /// 单模型维度的健康度（O6）。**不持久化**（重启重学，与 `model_cost` 同纪律）。
     /// 账号级是否可用（不看模型）。
     pub fn healthy(&self, now_ms: i64) -> bool {
-        !self.disabled && now_ms >= self.until_ms && now_ms >= self.breaker_until_ms
+        // ★ 凭据失效是**账号级硬约束**（issue #297）：冷却到期不代表能用 ——
+        //   被吊销的 refresh token 不会自己恢复，只能重新登录。
+        !self.disabled
+            && !self.needs_relogin
+            && now_ms >= self.until_ms
+            && now_ms >= self.breaker_until_ms
     }
 
     /// **自愈版**在途读数：租约全部过期 ⇒ 视为 0。
@@ -823,6 +865,10 @@ impl PoolEntry {
     pub fn status_of(&self, now_ms: i64) -> &'static str {
         if self.disabled {
             "disabled"
+        } else if self.needs_relogin {
+            // ★ 单列一态（issue #297）：它的处置是「重新登录」，不是「等冷却」
+            //   也不是「去池里手动启用」—— 混进 disabled 会让人找错出口。
+            "needs_relogin"
         } else if self.until_ms > now_ms || self.breaker_until_ms > now_ms {
             "cooling"
         } else if self.credits_refreshed_ms > 0 && self.credits <= 0 {
@@ -849,6 +895,14 @@ impl PoolEntry {
             "cooling" => {
                 if self.reason.is_empty() {
                     "冷却中".to_string()
+                } else {
+                    self.reason.clone()
+                }
+            }
+            // 凭据失效的具体原因（如 12153 revoked）比状态名有用得多，优先复述。
+            "needs_relogin" => {
+                if self.reason.is_empty() {
+                    "凭据已失效（需重新登录）".to_string()
                 } else {
                     self.reason.clone()
                 }
@@ -986,6 +1040,11 @@ impl crate::pool::entry_like::PoolEntryLike for PoolEntry {
         self.present_in_store
     }
 
+    /// 覆写成**真实值**：凭据已失效（`needs_relogin`）的号只能重新登录，不该被选中。
+    fn needs_relogin(&self) -> bool {
+        self.needs_relogin
+    }
+
     fn credits(&self) -> i64 {
         self.credits
     }
@@ -994,6 +1053,30 @@ impl crate::pool::entry_like::PoolEntryLike for PoolEntry {
         // WorkBuddy 的「快过期子集」由余额刷新（`credits_refresh`）写入，
         // 是一个**已算好的字段**，与调用时刻无关 —— 因此忽略 `now_ms`。
         self.credits_expiring
+    }
+
+    /// 覆写成**真实值**：WorkBuddy 有上游 `soonestExpireAt`，按「距到期的数量级」给紧迫度。
+    ///
+    /// 在此之前 WB 只靠 [`Self::expiring_credits`]（**已经**快过期的占比）表达紧迫，
+    /// 于是「7 天后到期的 100 分」与「7 小时后到期的 100 分」权重完全相同 ——
+    /// 上游明明给了 `soonestExpireAt`，却没人读（issue #286）。
+    ///
+    /// 与 Trae 共用 [`crate::pool::pick::expiry_urgency_ms`]：1 分钟 → ≈1.0、
+    /// 1 天 → ≈0.56、1 年 → ≈0.0。同一把尺子，避免「快过期」在两个产品线上
+    /// 权重尺度不同。权重由 `PoolConfig::expiry_urgency_weight` 提供。
+    fn expiry_urgency(&self, now_ms: i64) -> f64 {
+        if self.credits <= 0 {
+            return 0.0;
+        }
+        let Some(expire_ms) = self.soonest_expire_at_ms else {
+            return 0.0;
+        };
+        // 已过期不在这里加惩罚：那是刷新口径（`totalRemaining` 已剔除过期包）
+        // 与 `healthy_for_request` 的职责，重复扣分会让该账号被双重压制。
+        if expire_ms <= now_ms {
+            return 0.0;
+        }
+        crate::pool::pick::expiry_urgency_ms(expire_ms, now_ms)
     }
 
     fn success_ema(&self) -> f64 {
@@ -1118,6 +1201,39 @@ mod tests {
 
         item.disabled = true;
         assert_eq!(item.status_of(999_999), "disabled", "禁用优先于冷却");
+    }
+
+    /// ★ issue #297：凭据失效是**单列一态**，且优先于冷却 —— 冷却到期不会让一个被
+    /// 吊销的凭据复活，所以「等一会儿」不是可用状态。
+    ///
+    /// 反向对照：把 `status_of` 里的 `needs_relogin` 分支删掉 ⇒ 首条断言变
+    /// `available`；只在 `healthy()` 里加判据、不在 `status_of` 里加 ⇒ 摘要与状态
+    /// 列表会把失效号算进「可用」，卡片数字与选号结果再次不一致。
+    #[test]
+    fn status_of_reports_needs_relogin_before_cooling() {
+        let mut item = entry();
+        item.needs_relogin = true;
+        assert_eq!(item.status_of(1000), "needs_relogin");
+        assert!(!item.healthy(1000), "凭据失效不是「等一会儿就好」");
+
+        // 与冷却叠加时仍报凭据态：处置是重新登录，不是等冷却。
+        item.until_ms = 999_999;
+        assert_eq!(item.status_of(1000), "needs_relogin");
+
+        // 禁用是网关侧终态，优先于一切（含凭据态）。
+        item.disabled = true;
+        assert_eq!(item.status_of(1000), "disabled");
+    }
+
+    /// 凭据失效的 `rejection`：有具体原因（如 12153 revoked）就复述，没有就给一句
+    /// 可行动的话 —— 裸状态名（`needs_relogin`）对用户没有信息量。
+    #[test]
+    fn rejection_explains_needs_relogin() {
+        let mut item = entry();
+        item.needs_relogin = true;
+        assert_eq!(item.rejection(1000), "凭据已失效（需重新登录）");
+        item.reason = "12153 token revoked".to_string();
+        assert_eq!(item.rejection(1000), "12153 token revoked");
     }
 
     /// `rejection` 复述**具体原因**，而不是状态名 —— 排查时「12153」比「冷却中」有用。

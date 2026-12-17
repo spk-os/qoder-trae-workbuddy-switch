@@ -10,7 +10,7 @@ export const en = {
 
   "qoder.page.accounts.empty.title": "No Qoder account in this realm yet",
   "qoder.page.accounts.empty.description":
-    "Import from a signed-in Qoder client on this machine, or paste a PAT.",
+    "Import from a signed-in Qoder client, or paste a PAT.",
   "qoder.page.accounts.empty.action": "Add account",
   "qoder.page.accounts.empty.sources": "Sources on this machine",
 
@@ -208,11 +208,11 @@ export const en = {
   "qoder.page.accounts.metric.credits": "Credits",
   // Expiry badge (issue #166): warning = expiring soon (7-day window, same as WB / Trae).
   // Badge reports the **closest-expiring batch only**; per-batch absolute timestamps go in the tooltip.
-  "qoder.page.accounts.metric.expiringChip": "Closest expiry in {days} days · {amount} credits",
+  "qoder.page.accounts.metric.expiringChip": "Closest expiry in {days} days · {amount} credits within the following 20 hrs",
   /* Under an hour the badge speaks in minutes, so the last hour keeps moving. */
-  "qoder.page.accounts.metric.expiringChipMinutes": "Closest expiry in {minutes} min · {amount} credits",
+  "qoder.page.accounts.metric.expiringChipMinutes": "Closest expiry in {minutes} min · {amount} credits within the following 20 hrs",
   /* Within 48 hours the badge speaks in hours, so 25h and 47h stay distinguishable. */
-  "qoder.page.accounts.metric.expiringChipHours": "Closest expiry in {hours} hrs · {amount} credits",
+  "qoder.page.accounts.metric.expiringChipHours": "Closest expiry in {hours} hrs · {amount} credits within the following 20 hrs",
   "qoder.page.accounts.metric.expiringTipTitle": "Expiring batches ({n})",
   "qoder.page.accounts.metric.expiringTipLine": "{time} · {amount} credits",
 
@@ -313,7 +313,7 @@ export const en = {
   "qoder.page.overview.accounts.action": "Go to accounts",
   "qoder.page.overview.accounts.more": "{n} more",
   "qoder.page.overview.accounts.empty":
-    "No account in this realm yet — open the accounts page to import from this machine or paste a PAT.",
+    "No account in this realm yet — open the accounts page to import from the client or paste a PAT.",
   "qoder.page.overview.pending.title": "Usage and gateway are not landed yet",
   "qoder.page.overview.pending.description":
     "Daily tokens, credits and request logs all come from the gateway; until it is wired this page shows no placeholder KPIs.",

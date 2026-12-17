@@ -39,6 +39,7 @@ export type PoolTileKey =
   | "available"
   | "cooling"
   | "disabled"
+  | "needsRelogin"
   | "expired"
   | "zeroCredits"
   | "modelCooling"
@@ -77,6 +78,7 @@ export const WB_POOL_TILES: PoolTileKey[] = [
   "available",
   "cooling",
   "disabled",
+  "needsRelogin",
   "modelCooling",
   "zeroCredits",
   "excluded",
@@ -101,6 +103,9 @@ const TILE_META: Record<PoolTileKey, { labelKey: TranslationKey; tone: "ok" | "w
   available: { labelKey: "shared.gateway.pool.tile.available", tone: "ok" },
   cooling: { labelKey: "shared.gateway.pool.tile.cooling", tone: "warn" },
   disabled: { labelKey: "shared.gateway.pool.tile.disabled", tone: "danger" },
+  // ★ 凭据失效（issue #297）：与「已禁用」分开一格 —— 处置是重新登录，
+  //   混进「已禁用」会让人去池里找「启用」按钮。
+  needsRelogin: { labelKey: "shared.gateway.pool.tile.needsRelogin", tone: "danger" },
   expired: { labelKey: "shared.gateway.pool.tile.expired", tone: "warn" },
   zeroCredits: { labelKey: "shared.gateway.pool.tile.zeroCredits", tone: "muted" },
   modelCooling: { labelKey: "shared.gateway.pool.tile.modelCooling", tone: "warn" },
@@ -314,7 +319,12 @@ export function AccountPoolCard({
   const options = autoOptions ?? [
     { value: AUTO_OPTION, label: t("shared.gateway.pool.preferredAuto") },
   ];
-  const preferredInPool = preferredUid !== "" && accounts.some((a) => a.uid === preferredUid);
+  // ★ 哨兵值（`__sequential__` / `__max_credits__` / …）不是账号 uid：它们已经由
+  //   `options` 承载。若不排除，下拉里会**多出一条**「已指定的账号（当前不在池中）」——
+  //   「顺序」成为默认档后，这条假项会默认出现在每个人的下拉里。
+  const preferredIsAccount =
+    preferredUid !== "" && !options.some((option) => option.value === preferredUid);
+  const preferredInPool = preferredIsAccount && accounts.some((a) => a.uid === preferredUid);
   // 「不指定」的取值是空串，但 Radix 不吃空串 value ⇒ 用哨兵值显示。
   const selectValue = preferredUid === "" ? AUTO_OPTION : preferredUid;
 
@@ -352,7 +362,7 @@ export function AccountPoolCard({
             ))}
             {/* 指定的账号已不在池中（被删除 / 换了产品线）：仍要显示出来，
                 否则 Select 找不到匹配项会显示成空白，用户以为「没指定」。 */}
-            {preferredUid !== "" && !preferredInPool && (
+            {preferredIsAccount && !preferredInPool && (
               <SelectItem value={preferredUid}>
                 {t("shared.gateway.pool.preferredMissing")}
               </SelectItem>
@@ -406,15 +416,19 @@ export function AccountPoolCard({
       </div>
 
       {/* 格数不同 ⇒ 断点不同：5 格一行铺满；6 格（Trae：多了「已排除」）在中等宽度下
-          先折成 3 列，避免每格被压到放不下「积分过期」四个字。 */}
+          先折成 3 列，避免每格被压到放不下「积分过期」四个字。
+          ★ 7 格（WB：多「需重新登录」，issue #297）在大屏仍是一行 —— 每格 ~110px，
+          足够放下五个汉字；中等宽度折成 4 列。 */}
       <div
         className={cn(
           "grid gap-0 border-b border-border/60",
-          tiles.length >= 6
-            ? "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6"
-            : tiles.length >= 5
-              ? "grid-cols-2 sm:grid-cols-5"
-              : "grid-cols-2 sm:grid-cols-4",
+          tiles.length >= 7
+            ? "grid-cols-2 sm:grid-cols-4 lg:grid-cols-7"
+            : tiles.length >= 6
+              ? "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6"
+              : tiles.length >= 5
+                ? "grid-cols-2 sm:grid-cols-5"
+                : "grid-cols-2 sm:grid-cols-4",
         )}
       >
         {tiles.map((key, index) => {

@@ -165,6 +165,7 @@ pub fn parse(id: &str) -> Option<NamespaceTarget> {
     TRAE_EXTRA.iter().find(|s| s.id == id).map(...)  // ② 扩展层：整段精确匹配（禁 starts_with）
 }
 ```
+> **2026-12-14 外部平台**：新增 `NamespaceTarget::External(&'static str)`（首个取值为 `"doubao"`），对应 `RelayTarget::External`；`NamespaceSpec.product` 改为独立的 `NamespaceProduct` 展示分组（含 `External`），**不新增 `Product` / `Scope`**，避免把没有区域作用域的外部平台塞进作用域体系。转发在 `unified::routes` 中完成认证、命名空间与配额校验后，发往该平台自己的本机网关；统一 Key 的账号白名单通过内部请求头下传，由外部网关在选号阶段硬过滤。响应 `usage` 会回写统一 Key 的 token 配额（流式在 SSE 结束时结算，转发字节不缓冲）。
 
 | 层 | 内容 | 新增平台/程序线时 |
 |:--|:--|:--|
@@ -363,6 +364,23 @@ curl -s $BASE/v1/messages -H "Authorization: Bearer $KEY" \
     "message": "该 API Key 未被授权使用命名空间 `trae-global`（它只授权了 wb-cn、wb-global）。请到「API 服务 → 统一入口 → 密钥」为该 Key 勾选，或另建一把。",
     "type": "permission_error", "code": "namespace_forbidden" } }
 ```
+
+**②b 无账号的命名空间不进清单（`usable_namespaces`）**
+
+`/v1/models`、管理面清单预览、账号池总览只列 **已启用 ∩ 账号库至少有一个账号** 的命名空间
+（`UnifiedGatewayConfig::usable_namespaces` → `gateway_namespace::has_accounts`）。
+启用一个没导入账号的命名空间（默认启用集 6 条，用户通常只登了一个平台）曾在 `/v1/models`
+里列出一整段空命名空间，客户端把它当可用来源刷进缓存（真实踩到：`omp` 刷新出 `qoder-cn`
+却没有账号）。配置里那一项**保留**（不改写 `gateway_unified.json`）⇒ 导入账号后自动重新可见。
+
+**②c Key 的命名空间授权可改（`/api/unified-gateway/keys/namespaces`）**
+
+授权集原先**冻结在创建那一刻**（`update_policy` 明文只改配额 / 账号范围，不动命名空间）——
+新启用一个命名空间后，存量 Key 无法补授权，客户端清单里永远刷不出那段，只能吊销重建 + 改所有
+客户端配置。现在 `UnifiedApiKeyStore::update_authorization` 原地扩权 / 缩权（校验与创建同一份
+`validate_authorization`：空集 / 不在册 / 业务转发非 WB 或不在授权集内 一律拒绝，不落半改状态），
+key id / hash / 明文 / 吊销态 / 策略不动，客户端无需改 Key 配置。
+管理面：`POST /api/unified-gateway/keys/namespaces`（Tauri：`update_unified_api_key_authorization`）。
 
 **③ ~~Trae 命名空间 + `/v1/responses`（501）~~ —— 2026-10-22 起不再成立**
 
@@ -650,6 +668,11 @@ WB 侧再抽 `messages_for_region` / `responses_for_region`，Trae 侧再抽 `me
 `list_unified_api_keys` · `create_unified_api_key` · `revoke_unified_api_key` · `restore_unified_api_key` ·
 `delete_unified_api_key`（路径前缀 `/api/unified-gateway/…`）。**不进 `DEMO_READ_COMMANDS`**，
 也不进 `SCOPE_PARAMETERIZED`（跨作用域）。
+
+**2026-12 增补**：`update_unified_api_key_authorization`（`POST /api/unified-gateway/keys/namespaces`）
+—— 原地修改 Key 的命名空间授权；`config_payload` 新增 `namespaceAccounts`（每个在册命名空间的
+当前账号数）并把 `namespaces` 收成**实际可用**集（已启用 ∩ 有账号）。无账号的命名空间在界面上
+不可勾选 / 不可授权 / 不进清单。
 
 **两件都已收口**：
 

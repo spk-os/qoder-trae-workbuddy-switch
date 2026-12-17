@@ -45,7 +45,7 @@
 | 加新交互（先原型、后代码） | [`prototype/`](prototype/) → `index.html` 可直接打开 |
 | 账号页「客户端限流」怎么和网关「限流探测」联动（同一份数据 + 两处入口） | [`prototype/limit-link-proto.html`](prototype/limit-link-proto.html)（可点设计稿，**已落地**）+ [`prototype/verify-limit-link.mjs`](prototype/verify-limit-link.mjs)（34 条行为校验）+ [`specs/MODEL-LIMIT-PROBE-PLAN.md`](specs/MODEL-LIMIT-PROBE-PLAN.md) §5.9（口径） |
 | 想把「身份 / 账号生命周期 / 路由」并进一个运行时 | [`specs/UNIFIED-CONTROL-PLANE.md`](specs/UNIFIED-CONTROL-PLANE.md)（分层、七张表、配置仲裁、健康度路由、里程碑） |
-| 查这版改了什么 | [`releases/`](releases/)（最新：[`v2026.12.92052`](releases/v2026.12.92052.md)） |
+| 查这版改了什么 | [`releases/`](releases/)（最新：[`v2026.12.161257`](releases/v2026.12.161257.md)） |
 
 ---
 
@@ -161,6 +161,7 @@
 | [`issue-203-2026-11-13.md`](history/issue-203-2026-11-13.md) | 关联会话残留与 Qoder 签到误报问题用户报告（只读历史） |
 | [`issue-204-2026-11-13.md`](history/issue-204-2026-11-13.md) | WorkBuddy/Qoder 网关请求错误复现记录（只读历史） |
 | [`issue-205-2026-11-14.md`](history/issue-205-2026-11-14.md) | 教师企业版积分问题用户报告（只读历史） |
+| [`2026-12-16-issues-301-304-305-307.md`](history/2026-12-16-issues-301-304-305-307.md) | issues #301 / #304 / #305 / #307 修复记录（回收站空态 · Trae 切号互踢提示与设备标识联动 · Trae 签到跳过原因 · WB 国际版签到明示） |
 | [`issues-snapshot-2026-11-15.json`](history/issues-snapshot-2026-11-15.json) | GitHub issue 列表快照（截至 2026-11-15）（只读历史） |
 
 ---

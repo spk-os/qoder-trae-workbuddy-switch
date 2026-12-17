@@ -19,7 +19,7 @@ export const zh = {
 
   "qoder.page.accounts.empty.title": "这个区域还没有 Qoder 账号",
   "qoder.page.accounts.empty.description":
-    "可以从本机已登录的 Qoder 客户端导入，或粘贴一个 PAT。",
+    "可以从已登录的 Qoder 客户端导入，或粘贴一个 PAT。",
   "qoder.page.accounts.empty.action": "添加账号",
   "qoder.page.accounts.empty.sources": "本机来源",
 
@@ -217,13 +217,13 @@ export const zh = {
   "qoder.page.accounts.chip.toolsInUse": "使用中 {n} 个工具",
   "qoder.page.accounts.metric.credits": "积分",
   // 到期徽章（issue #166）：黄=临期警告（7 天窗口，与 WB / Trae 同口径）。
-  // 只报**最快到期的那一批**：天数与该批金额同批；逐批明细（绝对时刻）在 tooltip。
-  "qoder.page.accounts.metric.expiringChip": "最近到期 {days}天 · {amount} 积分",
+  // 时间取最快到期那一批，金额取该批到期起 20 小时内的总和；逐批明细（绝对时刻）在 tooltip。
+  "qoder.page.accounts.metric.expiringChip": "最近到期 {days}天 · 此后 20 小时内共 {amount} 积分",
   /* < 1 小时说分钟：与 `summarizeExpiring.soonestUnit` 同源；
      1 分钟以内向下取整到 0 分钟（刻意不设秒档）。 */
-  "qoder.page.accounts.metric.expiringChipMinutes": "最近到期 {minutes}分钟 · {amount} 积分",
+  "qoder.page.accounts.metric.expiringChipMinutes": "最近到期 {minutes}分钟 · 此后 20 小时内共 {amount} 积分",
   /* ≤ 48 小时用小时：与 `summarizeExpiring.soonestUnit` 同源。 */
-  "qoder.page.accounts.metric.expiringChipHours": "最近到期 {hours}小时 · {amount} 积分",
+  "qoder.page.accounts.metric.expiringChipHours": "最近到期 {hours}小时 · 此后 20 小时内共 {amount} 积分",
   "qoder.page.accounts.metric.expiringTipTitle": "按到期时间分批（共 {n} 批）",
   "qoder.page.accounts.metric.expiringTipLine": "{time} · {amount} 积分",
 
@@ -323,7 +323,7 @@ export const zh = {
   "qoder.page.overview.accounts.description": "按区域分家的两本账号库之一。",
   "qoder.page.overview.accounts.action": "去账号页",
   "qoder.page.overview.accounts.more": "另有 {n} 个",
-  "qoder.page.overview.accounts.empty": "这个区域还没有账号 —— 去账号页从本机导入或粘贴 PAT。",
+  "qoder.page.overview.accounts.empty": "这个区域还没有账号 —— 去账号页从客户端导入或粘贴 PAT。",
   "qoder.page.overview.pending.title": "用量与网关尚未落地",
   "qoder.page.overview.pending.description":
     "逐日 Token、额度与请求日志都来自网关；网关未接入前这里不摆空壳 KPI。",

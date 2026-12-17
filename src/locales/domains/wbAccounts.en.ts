@@ -10,6 +10,9 @@ export const en = {
   "wbAccounts.page.oauthAdd": "Add via OAuth scan",
   "wbAccounts.page.exportTitle": "Export account backup",
   "wbAccounts.page.loadFailed": "Failed to load",
+  // ★ issue #307: no check-in endpoint for WorkBuddy Global — say so and disable the entry.
+  "wbAccounts.page.checkinUnsupportedTitle": "Check-in is not supported in this scope",
+  "wbAccounts.page.checkinUnsupportedDesc": "WorkBuddy Global has no check-in endpoint upstream, so check-in entries are disabled; these accounts do not need to check in.",
   "wbAccounts.page.accountsAria": "{count} accounts",
   "wbAccounts.page.autoCheckin": "Auto check-in",
   "wbAccounts.page.autoCheckinSaving": "Saving auto check-in setting",
@@ -54,7 +57,7 @@ export const en = {
   "wbAccounts.empty.copyPath": "Copy path",
   "wbAccounts.empty.copyPathToast": "Path copied",
   "wbAccounts.empty.recheck": "Re-check",
-  "wbAccounts.empty.importLocal": "Import from this device",
+  "wbAccounts.empty.importLocal": "Import from the client",
 
   // ---- Current sign-in (not saved to the account library yet) ----
   "wbAccounts.currentLogin.title": "Signed in as {name}",
@@ -100,11 +103,11 @@ export const en = {
   "wbAccounts.card.tokenExpired": "Credentials expired",
   "wbAccounts.card.priority": "Priority",
   "wbAccounts.card.priorityTip": "Recommended priority",
-  "wbAccounts.card.expiringChip": "Closest expiry in {days} days · {amount} credits",
+  "wbAccounts.card.expiringChip": "Closest expiry in {days} days · {amount} credits within the following 20 hrs",
   /* Under an hour the badge speaks in minutes, so the last hour keeps moving. */
-  "wbAccounts.card.expiringChipMinutes": "Closest expiry in {minutes} min · {amount} credits",
+  "wbAccounts.card.expiringChipMinutes": "Closest expiry in {minutes} min · {amount} credits within the following 20 hrs",
   /* Within 48 hours the badge speaks in hours, so 25h and 47h stay distinguishable. */
-  "wbAccounts.card.expiringChipHours": "Closest expiry in {hours} hrs · {amount} credits",
+  "wbAccounts.card.expiringChipHours": "Closest expiry in {hours} hrs · {amount} credits within the following 20 hrs",
   "wbAccounts.card.expiringTipTitle": "Expiring batches ({n})",
   /* One line per batch: absolute timestamp + that batch's amount (the badge already
      answers "how soon"; this list answers "which day"). */
@@ -150,7 +153,7 @@ export const en = {
   "wbAccounts.card.waitingCredits": "Waiting for credit data…",
   "wbAccounts.card.creditFailed": "Failed to load credits",
   "wbAccounts.card.addPlaintextAccount": "Add via OAuth QR scan",
-  "wbAccounts.card.importLocal": "Re-import from this device",
+  "wbAccounts.card.importLocal": "Re-import from the client",
   "wbAccounts.card.creditPackFallback": "credit pack",
   "wbAccounts.card.setCurrent": "Set as current",
   "wbAccounts.card.switching": "Switching…",
@@ -345,6 +348,7 @@ export const en = {
   "wbAccounts.toast.checkinSuccess": "Check-in successful",
   "wbAccounts.toast.checkedInToday": "Already checked in today",
   "wbAccounts.toast.checkinFail": "Check-in failed",
+  "wbAccounts.toast.checkinUnsupported": "Check-in is not supported in this scope",
   "wbAccounts.toast.tokenRefreshFail": "Token refresh failed",
   "wbAccounts.toast.tokenRefreshed": "Token refreshed",
   "wbAccounts.toast.tokenRefreshRetry": "Token refresh failed temporarily, please retry",

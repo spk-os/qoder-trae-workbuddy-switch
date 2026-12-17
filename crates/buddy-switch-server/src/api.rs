@@ -341,6 +341,23 @@ fn api_routes() -> Router {
             "/api/external-credits/accounts/provider/remove",
             post(api_external_credit_provider_account_remove),
         )
+        // ---- 回收站（软删除 / 恢复 / 彻底删除）----
+        .route(
+            "/api/external-credits/accounts/trash",
+            get(api_external_credit_trash),
+        )
+        .route(
+            "/api/external-credits/accounts/trash/restore",
+            post(api_external_credit_trash_restore),
+        )
+        .route(
+            "/api/external-credits/accounts/trash/purge",
+            post(api_external_credit_trash_purge),
+        )
+        .route(
+            "/api/external-credits/accounts/trash/clear",
+            post(api_external_credit_trash_clear),
+        )
         .route(
             "/api/external-credits/refresh",
             post(api_external_credit_refresh),
@@ -348,6 +365,36 @@ fn api_routes() -> Router {
         .route(
             "/api/external-credits/refresh/provider",
             post(api_external_credit_provider_refresh),
+        )
+        // ---- 账号治理（启停 / 自动签到 / 人工验证恢复）----
+        .route(
+            "/api/external-credits/accounts/toggle",
+            post(api_external_credit_account_toggle),
+        )
+        .route(
+            "/api/external-credits/accounts/auto-checkin",
+            post(api_external_credit_account_auto_checkin),
+        )
+        .route(
+            "/api/external-credits/accounts/restored",
+            post(api_external_credit_account_restored),
+        )
+        .route(
+            "/api/external-credits/accounts/verify",
+            post(api_external_credit_account_verify),
+        )
+        // ---- 豆包每日签到 ----
+        .route(
+            "/api/external-credits/doubao/checkin",
+            get(api_external_doubao_checkin_status),
+        )
+        .route(
+            "/api/external-credits/doubao/checkin/run",
+            post(api_external_doubao_checkin_run),
+        )
+        .route(
+            "/api/external-credits/doubao/checkin/schedule",
+            post(api_external_doubao_checkin_schedule),
         )
         .route(
             "/api/external-credits/raccoon/authorize/start",
@@ -430,6 +477,10 @@ fn api_routes() -> Router {
         .route(
             "/api/external-gateway/stop",
             post(api_external_gateway_stop),
+        )
+        .route(
+            "/api/external-gateway/rotate-key",
+            post(api_external_gateway_rotate_key),
         )
         .route("/api/token-stats", get(api_token_statistics))
         .route("/api/checkin", post(api_checkin))
@@ -574,6 +625,11 @@ fn api_routes() -> Router {
         .route(
             "/api/unified-gateway/keys/policy",
             post(api_unified_gateway_set_key_policy),
+        )
+        // ★ 命名空间授权可改（此前冻结在创建那一刻 ⇒ 新启用命名空间后存量 Key 只能吊销重建）。
+        .route(
+            "/api/unified-gateway/keys/namespaces",
+            post(api_unified_gateway_update_key_authorization),
         )
         .route(
             "/api/unified-gateway/keys/usage",
@@ -1563,7 +1619,7 @@ async fn api_accounts_import_local(Json(body): Json<Value>) -> Response {
                 Ok(Ok(value)) => json_ok(value),
                 Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
                 Err(error) => json_err(
-                    format!("导入本机账号失败: {error}"),
+                    format!("从客户端导入账号失败: {error}"),
                     StatusCode::INTERNAL_SERVER_ERROR,
                 ),
             }
@@ -3604,6 +3660,40 @@ async fn api_external_credit_provider_account_remove(Json(body): Json<Value>) ->
     }
 }
 
+async fn api_external_credit_trash(RawQuery(query): RawQuery) -> Response {
+    let provider = query_value(query.as_deref(), "provider").unwrap_or_default();
+    match buddy_switch_core::modules::external_credits::list_trash(Some(&provider)) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn api_external_credit_trash_restore(Json(body): Json<Value>) -> Response {
+    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("");
+    let id = body.get("accountId").and_then(Value::as_str).unwrap_or("");
+    match buddy_switch_core::modules::external_credits::restore_account(id, Some(provider)) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn api_external_credit_trash_purge(Json(body): Json<Value>) -> Response {
+    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("");
+    let id = body.get("accountId").and_then(Value::as_str).unwrap_or("");
+    match buddy_switch_core::modules::external_credits::purge_account(id, Some(provider)) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn api_external_credit_trash_clear(Json(body): Json<Value>) -> Response {
+    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("");
+    match buddy_switch_core::modules::external_credits::clear_trash(Some(provider)) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
 async fn api_external_credit_refresh() -> Response {
     match buddy_switch_core::modules::external_credits::refresh_all().await {
         Ok(value) => json_ok(value),
@@ -3614,6 +3704,88 @@ async fn api_external_credit_refresh() -> Response {
 async fn api_external_credit_provider_refresh(Json(body): Json<Value>) -> Response {
     let provider = body.get("provider").and_then(Value::as_str).unwrap_or("");
     match buddy_switch_core::modules::external_credits::refresh_provider(Some(provider)).await {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn api_external_credit_account_toggle(Json(body): Json<Value>) -> Response {
+    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("");
+    let account_id = body.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    match buddy_switch_core::modules::external_credits::set_account_enabled(
+        provider, account_id, enabled,
+    ) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn api_external_credit_account_auto_checkin(Json(body): Json<Value>) -> Response {
+    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("");
+    let account_id = body.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let enabled = body
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match buddy_switch_core::modules::external_credits::set_account_auto_checkin(
+        provider, account_id, enabled,
+    ) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// 用户点「我已人工验证」：账号进入单次试跑状态。
+async fn api_external_credit_account_restored(Json(body): Json<Value>) -> Response {
+    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("");
+    let account_id = body.get("accountId").and_then(Value::as_str).unwrap_or("");
+    match buddy_switch_core::modules::external_credits::mark_account_verification_restored(
+        provider, account_id,
+    ) {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// 「试跑验证」：真打一次上游，成功才恢复 `ready`。
+async fn api_external_credit_account_verify(Json(body): Json<Value>) -> Response {
+    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("");
+    let account_id = body.get("accountId").and_then(Value::as_str).unwrap_or("");
+    match buddy_switch_core::modules::external_credits::verify_account(provider, account_id).await {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_GATEWAY),
+    }
+}
+
+async fn api_external_doubao_checkin_status() -> Response {
+    match buddy_switch_core::modules::external_doubao_checkin::snapshot() {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn api_external_doubao_checkin_run(Json(body): Json<Value>) -> Response {
+    let account_id = body.get("accountId").and_then(Value::as_str).unwrap_or("");
+    let source = body
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("manual");
+    match buddy_switch_core::modules::external_doubao_checkin::checkin(account_id, source).await {
+        Ok(value) => json_ok(value),
+        // 签到失败是**业务状态**（已写进 attempt），不是 HTTP 错误；只有账号不存在 /
+        // 已停用这类调用方错误才走 400。
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn api_external_doubao_checkin_schedule(Json(body): Json<Value>) -> Response {
+    let enabled = body
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let time = body.get("time").and_then(Value::as_str);
+    match buddy_switch_core::modules::external_doubao_checkin::set_schedule(enabled, time) {
         Ok(value) => json_ok(value),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }
@@ -3680,8 +3852,10 @@ async fn api_external_login_describe(RawQuery(query): RawQuery) -> Response {
 /// 从本机豆包桌面客户端**只读**导入登录态。
 ///
 /// 「没装客户端」是 `imported:false`（**不是**错误），前端据此给可执行的原因。
+/// 走与桌面端一致的 [`import_verified`] 生产路径：落库前真打一次余额端点，
+/// 录入真实用户名，并把过期 / 别的账号的会话挡在库外（issue #273）。
 async fn api_external_credit_doubao_import() -> Response {
-    json_ok(buddy_switch_core::modules::external_doubao_import::import())
+    json_ok(buddy_switch_core::modules::external_doubao_import::import_verified().await)
 }
 
 /// 导出外部平台账号（含凭据，给「换机 / 备份」用）。
@@ -3766,7 +3940,7 @@ async fn api_external_credit_accounts_import(Json(body): Json<Value>) -> Respons
 /// 所以文案要引导用户「改用别的登录方式」，而不是「该功能不可用」。
 async fn api_external_login_webview_desktop_only() -> Response {
     json_err(
-        "应用内登录窗需要桌面版：当前运行的是一体化服务端/命令行形态，没有内嵌浏览器。豆包仍可用「从本机导入」读取桌面客户端的登录态，小浣熊与 Loomy 的授权流程也不受影响。".to_string(),
+        "应用内登录窗需要桌面版：当前运行的是一体化服务端/命令行形态，没有内嵌浏览器。豆包仍可用「从客户端导入」读取桌面客户端的登录态，小浣熊与 Loomy 的授权流程也不受影响。".to_string(),
         StatusCode::BAD_REQUEST,
     )
 }
@@ -3825,6 +3999,22 @@ async fn api_external_gateway_stop(Json(body): Json<Value>) -> Response {
         Ok(provider) => {
             buddy_switch_gateway::external::runtime()
                 .stop(provider)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    match result {
+        Ok(value) => json_ok(value),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn api_external_gateway_rotate_key(Json(body): Json<Value>) -> Response {
+    let provider = body.get("provider").and_then(Value::as_str).unwrap_or("");
+    let result = match buddy_switch_gateway::external::Provider::parse(provider) {
+        Ok(provider) => {
+            buddy_switch_gateway::external::runtime()
+                .rotate_key(provider)
                 .await
         }
         Err(error) => Err(error),
@@ -5289,7 +5479,7 @@ async fn api_trae_import_local(Json(body): Json<Value>) -> Response {
         Ok(Ok(value)) => json_ok(value),
         Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
         Err(error) => json_err(
-            format!("导入本机账号失败: {error}"),
+            format!("从客户端导入账号失败: {error}"),
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
     }
@@ -8832,6 +9022,38 @@ async fn api_unified_gateway_revoke_key(Json(body): Json<Value>) -> Response {
         );
     }
     match shared.keys.revoke(id) {
+        Ok(()) => json_ok(json!({ "ok": true })),
+        Err(error) => json_err(error, StatusCode::BAD_REQUEST),
+    }
+}
+
+/// POST /api/unified-gateway/keys/namespaces —— 更新某把统一 Key 的命名空间授权。
+///
+/// ★ **只改命名空间授权**（`namespaces` / `bizNamespace`），不动策略 / 明文 / 吊销态。
+/// 校验与创建同一份（`UnifiedApiKeyStore::validate_authorization`）。
+async fn api_unified_gateway_update_key_authorization(Json(body): Json<Value>) -> Response {
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+    let namespaces: Vec<String> = body
+        .get("namespaces")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    // 前端发 camelCase，手工调 API 的人可能发 snake_case ⇒ 两种都收（同 create handler）。
+    let biz_namespace = body
+        .get("bizNamespace")
+        .or_else(|| body.get("biz_namespace"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    match crate::unified_gateway_host::shared_state()
+        .keys
+        .update_authorization(id, namespaces, biz_namespace)
+    {
         Ok(()) => json_ok(json!({ "ok": true })),
         Err(error) => json_err(error, StatusCode::BAD_REQUEST),
     }

@@ -15,6 +15,9 @@ export const zh = {
   "wbAccounts.page.oauthAdd": "OAuth 扫码添加",
   "wbAccounts.page.exportTitle": "导出账号备份",
   "wbAccounts.page.loadFailed": "加载失败",
+  // ★ issue #307：国际版没有签到接口，明确告知并禁用入口（不再点了才报「签到失败」）。
+  "wbAccounts.page.checkinUnsupportedTitle": "该作用域不支持签到",
+  "wbAccounts.page.checkinUnsupportedDesc": "WorkBuddy 国际版上游没有签到接口，签到入口已禁用；无需为这些账号签到。",
   "wbAccounts.page.accountsAria": "{count} 个账号",
   "wbAccounts.page.autoCheckin": "自动签到",
   "wbAccounts.page.autoCheckinSaving": "正在保存自动签到设置",
@@ -62,7 +65,7 @@ export const zh = {
   "wbAccounts.empty.copyPath": "复制路径",
   "wbAccounts.empty.copyPathToast": "路径已复制",
   "wbAccounts.empty.recheck": "重新检测",
-  "wbAccounts.empty.importLocal": "从本机导入",
+  "wbAccounts.empty.importLocal": "从客户端导入",
 
   // ---- 当前登录账号（尚未保存进账号库） ----
   // 账号库为空 ≠ 没有登录态：客户端可能已登录、只是用户还没点过「从本机导入」。
@@ -114,14 +117,16 @@ export const zh = {
   "wbAccounts.card.priority": "优先",
   "wbAccounts.card.priorityTip": "建议优先使用",
   // 原型 `.acct-chips` 第三条（`:2507`）的形态。
-  // ★ 2026-11-09：徽章只报**最快到期的那一批** —— 天数与该批金额同批（`batches[0]`），
-  //   不再把「窗口内总量」和某一批的天数拼在一起（那是两批积分，怎么拼都有半句假话）。
-  "wbAccounts.card.expiringChip": "最近到期 {days}天 · {amount} 积分",
+  // 时间取**最快到期那一批**，金额取该批到期起 20 小时内的总和（`summarizeExpiring`）；
+  // ★ 文案必须把「金额的边界」说出来：`此后 20 小时内共`。只写「最近到期 2小时 · 77 积分」
+  //   会让人读成「77 全都 2 小时后作废」，而实际上只有第一批是 2 小时（#292 的读法风险）。
+  // 不把「7 天窗口总量」和某一批的天数拼在一起（那是两批积分，怎么拼都有半句假话）。
+  "wbAccounts.card.expiringChip": "最近到期 {days}天 · 此后 20 小时内共 {amount} 积分",
   /* < 1 小时说分钟：最后一小时里「1 小时」会停滞，用户看不出还剩多少；
      1 分钟以内向下取整到 0 分钟（刻意不设秒档）。 */
-  "wbAccounts.card.expiringChipMinutes": "最近到期 {minutes}分钟 · {amount} 积分",
+  "wbAccounts.card.expiringChipMinutes": "最近到期 {minutes}分钟 · 此后 20 小时内共 {amount} 积分",
   /* ≤ 48 小时用小时：25 小时与 47 小时各自说准，不被都写成「1 天」。 */
-  "wbAccounts.card.expiringChipHours": "最近到期 {hours}小时 · {amount} 积分",
+  "wbAccounts.card.expiringChipHours": "最近到期 {hours}小时 · 此后 20 小时内共 {amount} 积分",
   "wbAccounts.card.expiringTipTitle": "按到期时间分批（共 {n} 批）",
   /* 明细一行一批：**绝对时刻**（`2026-11-20 23:59`）+ 该批金额。
      ★ 不用相对倒计时：这一行要和账号页 / 抽屉里的日期直接对照；
@@ -186,7 +191,7 @@ export const zh = {
   "wbAccounts.card.waitingCredits": "等待积分数据…",
   "wbAccounts.card.creditFailed": "积分查询失败",
   "wbAccounts.card.addPlaintextAccount": "用 OAuth 扫码添加",
-  "wbAccounts.card.importLocal": "从本机导入覆盖",
+  "wbAccounts.card.importLocal": "从客户端导入覆盖",
   "wbAccounts.card.creditPackFallback": "积分包",
   "wbAccounts.card.setCurrent": "设为当前",
   "wbAccounts.card.switching": "切换中…",
@@ -384,6 +389,7 @@ export const zh = {
   "wbAccounts.toast.checkinSuccess": "签到成功",
   "wbAccounts.toast.checkedInToday": "今天已签到",
   "wbAccounts.toast.checkinFail": "签到失败",
+  "wbAccounts.toast.checkinUnsupported": "该作用域不支持签到",
   "wbAccounts.toast.tokenRefreshFail": "Token 刷新失败",
   "wbAccounts.toast.tokenRefreshed": "Token 已刷新",
   "wbAccounts.toast.tokenRefreshRetry": "Token 刷新暂时失败，请稍后重试",

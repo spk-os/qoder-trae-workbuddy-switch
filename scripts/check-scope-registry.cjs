@@ -5406,18 +5406,20 @@ check("★ P5-⑤ 程序位表驱动：4 个入口走 `find(table, id)`，无按
   return `4 入口走 find(table,id) · 无 id 硬编码 · ${ids.length} 程序位（${ids.join(",")}）· 单测在`;
 });
 
-check("★ P5 边界：WB 选号基线未动（expiry_urgency_weight=0.0 / deterministic=false）", () => {
+check("★ P5 边界：WB 选号基线未动（expiry_urgency_weight=50.0 / deterministic=false）", () => {
   /* 变异⑥（落点 = pool/mod.rs）：改 `PoolConfig::default()` 的任一字段 ⇒ 本条变红
-     （WB 选号结果会**静默**改变）。 */
+     （WB 选号结果会**静默**改变）。
+     ★ 2026-12-14 issue #286 有意把默认值从 0.0 调到 50.0（让临期紧迫度压过积分项）；
+       基线随之更新。任何再改动仍必须是有意识的，并同步 `pool/mod.rs` 的冻结单测。 */
   const pool = readCode(P5_POOL_MOD_RS);
-  if (!/expiry_urgency_weight:\s*0\.0/.test(pool)) {
+  if (!/expiry_urgency_weight:\s*50\.0/.test(pool)) {
     throw new Error("`expiry_urgency_weight` 默认被改（WB 选号会静默漂移）");
   }
   if (!/deterministic:\s*false/.test(pool)) throw new Error("`deterministic` 默认被改（WB 选号会静默漂移）");
   if (!/fn workbuddy_pick_policy_defaults_are_a_frozen_baseline/.test(pool)) {
     throw new Error("缺选号基线冻结单测");
   }
-  return "0.0 / false · 基线冻结单测在";
+  return "50.0 / false · 基线冻结单测在";
 });
 
 check("★ P5 边界：`BackgroundTask` 表登记 AutoBackup 且**两宿主**都有 spawn 分支", () => {
@@ -9272,6 +9274,89 @@ check("★ 升级前说明：`available` 态真的把版本说明渲染出来（
   if (!/showCloseButton=\{!busy/.test(dialog)) throw new Error("下载中仍可关闭 —— 安装会半途而废");
   if (!/if \(busy\) return;/.test(dialog)) throw new Error("`onOpenChange` 没拦住下载中的关闭");
   return "说明态有内容 · 下载中不可关";
+});
+
+/* ── 升级弹窗里的支持卡（2026-12-14）：收款码直接可见，但只有一处渲染实现 ─────
+ *
+ * 需求原话：「升级中下载弹窗可否加入这些变现元素」，第一版只做了一行文字入口，
+ * 实际看下来**不够明显**。现在改成一张卡：两张收款码 + 爱发电 / Star 两个入口，
+ * 在说明态、下载中（纯死时间）与已就绪（好感峰值）出现，位置都在版本说明上方。
+ *
+ * 关键约束不是「别放码」，而是「码只有一处画法」：升级弹窗的紧凑档与完整打赏弹窗
+ * 共用 `DonateQrGrid`（`size` 档位不同，`object-contain` 永远不变）。二维码被
+ * `object-cover` 裁掉定位角就扫不出来 —— 这类事故只在某一处复现，最难查。
+ *
+ * 变异锚：
+ *   ① 把 `<SupportStrip />` 从 available / downloading / ready 任一处删掉 ⇒ 变红；
+ *   ② 支持卡绕过 `DonateQrGrid` 自己 import 收款码图 ⇒ 变红（第二份实现）；
+ *   ③ `DonateDialog` 不再用 `DonateQrGrid` ⇒ 变红（两处码会开始漂移）；
+ *   ④ `DonateQrGrid` 里把 `object-contain` 改成 `object-cover` ⇒ 变红（码被裁）；
+ *   ⑤ 把「免费」从徽标文案里删掉 ⇒ 变红（下载中出现的收款码不能再像催付）。
+ */
+check("★ 升级弹窗：支持卡直接摆收款码，但只有一处渲染实现", () => {
+  const dialog = readCode("src/components/update-install-dialog.tsx");
+  const strip = readCode("src/components/support-strip.tsx");
+  const donate = readCode("src/components/donate-dialog.tsx");
+  const grid = readCode("src/components/donate-qr-grid.tsx");
+
+  /* 只在**正文区**里切片：`stage === "error"` 在 `meta` 计算里更早出现过一次，
+     从文件头 indexOf 会切出空区间（本用例第一版就是这么假红的）。 */
+  const body = dialog.slice(dialog.indexOf("data-update-body"));
+  const available = body.slice(
+    body.indexOf('stage === "available"'),
+    body.indexOf('stage === "checking"'),
+  );
+  const downloading = body.slice(
+    body.indexOf('stage === "downloading"'),
+    body.indexOf('stage === "ready"'),
+  );
+  const ready = body.slice(
+    body.indexOf('stage === "ready"'),
+    body.indexOf('stage === "error"'),
+  );
+  if (!available.includes("<SupportStrip")) {
+    throw new Error("说明态（还没点升级）没有支持卡");
+  }
+  if (!downloading.includes("<SupportStrip")) {
+    throw new Error("下载中（死时间）没有支持卡");
+  }
+  if (!ready.includes("<SupportStrip")) {
+    throw new Error("已就绪（好感峰值）没有支持卡");
+  }
+  /* 位置判据：说明态的卡必须在版本说明**上方**（用户要求与下载中同一位置），
+     掉到说明下面就等于「读完才看到」，和需求相反。 */
+  if (
+    body.indexOf('stage === "available"') >
+    body.indexOf('stage !== "error" &&')
+  ) {
+    throw new Error("说明态的支持卡跑到版本说明下方了 —— 应在说明上方");
+  }
+  if ((dialog.match(/<SupportStrip\b/g) || []).length !== 3) {
+    throw new Error("支持卡出现在了失败态，或重复出现 —— 只允许说明态、下载中与已就绪三处");
+  }
+  if (!/<DonateQrGrid\b/.test(strip) || !/compact/.test(strip)) {
+    throw new Error("支持卡没有用紧凑档 `DonateQrGrid` —— 收款码会没有可见的落点");
+  }
+  if (/donate-(wechat|alipay)/.test(strip)) {
+    throw new Error("支持卡自己 import 了收款码图 —— 二维码出现了第二份实现");
+  }
+  if (!/<DonateQrGrid\b/.test(donate)) {
+    throw new Error("完整打赏弹窗没有复用 `DonateQrGrid` —— 大小两处码会开始漂移");
+  }
+  if (!/donate-wechat/.test(grid) || !/donate-alipay/.test(grid)) {
+    throw new Error("`DonateQrGrid` 没把两张收款码都接上");
+  }
+  if (!/object-contain/.test(grid) || /object-cover/.test(grid)) {
+    throw new Error("二维码没有用 `object-contain` —— 裁掉定位角就扫不出来");
+  }
+  const zh = readCode("src/locales/domains/wbSettings.zh.ts");
+  if (!/"wbSettings\.support\.badge": "[^"]*免费/.test(zh)) {
+    throw new Error("支持卡徽标没有写明「免费」—— 下载中的收款码会被读成催付");
+  }
+  if (!/wbSettings\.support\.badge/.test(strip)) {
+    throw new Error("支持卡没有渲染「更新完全免费」徽标");
+  }
+  return "说明 + 下载中 + 已就绪 · 码直接可见 · 大小两档共用一个 DonateQrGrid";
 });
 
 check("★ 版本说明只吃结构化纯文本（不解析 markdown、不 innerHTML 外部内容）", () => {

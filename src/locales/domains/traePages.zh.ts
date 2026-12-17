@@ -79,9 +79,9 @@ export const zh = {
   "trae.page.accounts.checkinRetryFailed": "重试失败项",
 
   // ---- 导入本机账号 ----
-  "trae.page.accounts.importLocalDone": "已导入本机账号",
+  "trae.page.accounts.importLocalDone": "已从客户端导入账号",
   "trae.page.accounts.importLocalUid": "{name} · UID {uid}",
-  "trae.page.accounts.importLocalFailed": "导入本机账号失败",
+  "trae.page.accounts.importLocalFailed": "从客户端导入账号失败",
 
   // ---- 「添加与迁移账号」横幅 ----
   "trae.page.accounts.oauthLogin": "OAuth 网页登录",
@@ -146,6 +146,13 @@ export const zh = {
   "trae.page.accounts.resultSuccess": "成功",
   "trae.page.accounts.resultFailed": "失败",
   "trae.page.accounts.resultEmpty": "本轮没有需要签到的账号（今日已签到、冷却中或凭据过期）。",
+  // ★ issue #305：被跳过的账号逐条给原因，灰色行展示。
+  "trae.page.accounts.resultFiltered": "已跳过",
+  "trae.page.accounts.skipReason.checked_today": "今日已签到",
+  "trae.page.accounts.skipReason.jwt_expired": "JWT 已过期",
+  "trae.page.accounts.skipReason.jwt_unknown": "JWT 无法解析",
+  "trae.page.accounts.skipReason.cooldown": "冷却中",
+  "trae.page.accounts.skipReason.scope_filtered": "不在所选范围",
 
   // ⚠️ 2026-10-10：原「上次签到卡」（`lastTitle` / `lastUnknownTime` / `lastNotToday` /
   //    `lastTruncated` / `lastCooldownDetail` / `lastCooldownItem` / `lastCooldownPermanent` /
@@ -185,13 +192,13 @@ export const zh = {
   "trae.page.accounts.emptyReasonNoSession": "客户端已安装，但当前无可用登录态",
   "trae.page.accounts.emptyReasonEncryptedLead": "客户端已登录，但凭据是加密存储的",
   "trae.page.accounts.emptyReasonEncryptedMid": "——Trae 1.107.x 起不再把明文 JWT 写入",
-  "trae.page.accounts.emptyReasonEncryptedTail": "，因此本机导入读不到它。这是**当前版本最常见**的原因。",
+  "trae.page.accounts.emptyReasonEncryptedTail": "，因此从客户端导入读不到它。这是**当前版本最常见**的原因。",
   "trae.page.accounts.emptyReasonEmpty": "账号库为空，且尚未通过网页登录或备份文件添加过账号",
   "trae.page.accounts.emptyRecommendLabel": "推荐做法：",
   "trae.page.accounts.emptyRecommendBody": "用「OAuth 网页登录」在浏览器里登录一次并授权。应用会自己接住回调，无需查找任何本地文件，也无需粘贴令牌——这是唯一不受加密存储影响的方式。",
   "trae.page.accounts.emptyRecheck": "重新检测",
   "trae.page.accounts.emptyImportHint": "仅适用于旧版客户端或凭据仍是明文的安装；1.107.x 起通常读不到",
-  "trae.page.accounts.emptyImportTry": "尝试从本机导入",
+  "trae.page.accounts.emptyImportTry": "尝试从客户端导入",
   "trae.page.accounts.emptyDetectedDir": "已探测的登录态目录：",
   "trae.page.accounts.emptyExpectedDir": "客户端数据目录（预期位置）：",
   "trae.page.accounts.emptyNoDataDir": "尚未探测到客户端数据目录",
@@ -273,6 +280,7 @@ export const zh = {
   // ---- 设备标识 ----
   "trae.page.settings.deviceGroup": "设备标识",
   "trae.page.settings.resetLabel": "重置设备标识",
+  "trae.page.settings.deviceInterlockHint": "注意：Trae 同设备多账号切号时，上游可能按设备互踢会话，导致其他账号的令牌失效（签到/刷新返回 4014）—— 需要重新登录该账号并保存登录态。手动重置设备标识会改写本机全部账号共用的设备身份，可能让所有已保存的账号都要求重新授权；切号时可在确认框勾选「同时重置设备标识」按次联动重置。",
   "trae.page.settings.resetDesc": "依次处理 6 层客户端设备标识：machineid 文件、storage.json 遥测与设备 ID、aha/TinyStorage、注册表 MachineGuid（仅 Windows）、WebView 追踪数据。操作前请确保已保存登录态快照。",
   "trae.page.settings.reset": "重置",
   "trae.page.settings.resetResultPrefix": "上次结果：",

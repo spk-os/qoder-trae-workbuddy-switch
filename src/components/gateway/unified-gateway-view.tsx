@@ -51,6 +51,7 @@ import { copyText } from "@/lib/clipboard";
 import { gatewayRootUrl } from "@/lib/gateway-url";
 import { formatDate } from "@/lib/format";
 import { useT } from "@/lib/i18n";
+import { retainedAuthorizations } from "@/lib/namespace-authorization";
 import {
   KeyPermissionDrawer,
   KeyRowDetail,
@@ -94,6 +95,8 @@ const NAMESPACE_META: readonly NamespaceMeta[] = [
      落到「其他」分组并显示原始 id（`metaOf` 的兜底），看起来像未知平台。 */
   { id: "qoder-cn", platform: "Qoder", client: "Qoder CN（桌面版）", defaultOn: true },
   { id: "qoder-global", platform: "Qoder", client: "Qoder（桌面版）", defaultOn: true },
+  /* 豆包（外部平台，2026-12-14 接入）：非默认启用，转发到豆包自己的本地网关。 */
+  { id: "doubao", platform: "豆包", client: "豆包 · 网页账号池", defaultOn: false },
 ];
 
 /** 一条展示记录：镜像表里有则用它的说明，没有（后端新增了平台而前端还没跟上）则**原样显示 id** —— 不隐藏。 */
@@ -183,6 +186,7 @@ export function UnifiedGatewayView({
   section,
   onGoSection,
   className,
+  sampleModel,
 }: {
   section: UnifiedGatewaySection;
   /**
@@ -191,8 +195,11 @@ export function UnifiedGatewayView({
    */
   onGoSection?: (next: UnifiedGatewaySection) => void;
   className?: string;
+  /** 接入示例里的模型名；外部平台页传自己的命名空间，避免示例指向 WorkBuddy。 */
+  sampleModel?: string;
 }) {
   const t = useT();
+  const sampleModelValue = sampleModel ?? SAMPLE_MODEL;
   const [snapshot, setSnapshot] = useState<api.UnifiedGatewaySnapshot | null>(null);
   const [keys, setKeys] = useState<api.UnifiedApiKeyView[]>([]);
   /** 首屏加载：**只在从来没有数据时**用骨架 —— 保存后重读不该把用户正看着的配置换成骨架。 */
@@ -219,6 +226,8 @@ export function UnifiedGatewayView({
   const [expandedKeyId, setExpandedKeyId] = useState<string | null>(null);
   const [permTarget, setPermTarget] = useState<api.UnifiedApiKeyView | null>(null);
   const [permSaving, setPermSaving] = useState(false);
+  /** 正在编辑命名空间授权的 Key（`null` = 对话框关闭）。 */
+  const [authTarget, setAuthTarget] = useState<api.UnifiedApiKeyView | null>(null);
   const [usageMap, setUsageMap] = useState<Record<string, KeyUsageSnapshot>>({});
 
   /** 旧台账的 Key 没有策略字段 ⇒ 归一化成完整策略（缺省 = 改造前行为）。 */
@@ -283,6 +292,22 @@ export function UnifiedGatewayView({
       toast.error(t("wbStats.keyPerm.saveFail"), { description: String(error) });
     } finally {
       setPermSaving(false);
+    }
+  }
+
+  /** 保存某把 Key 的命名空间授权（原地扩权 / 缩权，不换 Key）。 */
+  async function onSaveAuthorization(
+    target: api.UnifiedApiKeyView,
+    namespaces: string[],
+    bizNamespace: string | null,
+  ) {
+    try {
+      await api.updateUnifiedApiKeyAuthorization(target.id, namespaces, bizNamespace);
+      setAuthTarget(null);
+      await load();
+      toast.success(t("unifiedGateway.keyAuthSaved"), { description: target.name });
+    } catch (error) {
+      toast.error(t("unifiedGateway.keyAuthSaveFail"), { description: String(error) });
     }
   }
   const [models, setModels] = useState<api.UnifiedModelsPreview | null>(null);
@@ -410,6 +435,13 @@ export function UnifiedGatewayView({
     return { key: "ready", tone: "ok", count: 0 };
   }
 
+  const accountCounts = snapshot?.namespaceAccounts ?? {};
+  /** 该命名空间此刻有没有账号（`undefined` = 快照未到 ⇒ 按有账号处理，不误禁）。 */
+  const hasAccounts = useCallback(
+    (id: string) => (accountCounts[id] ?? 1) > 0,
+    [accountCounts],
+  );
+
   /** 保存配置：**先落库再更新内存态** —— 否则行会「假装切了」（状态矩阵里的既有约定）。 */
   const save = useCallback(
     async (patch: Partial<api.UnifiedGatewayConfigView>) => {
@@ -418,8 +450,29 @@ export function UnifiedGatewayView({
       setSaving(true);
       try {
         const result = await api.saveUnifiedGatewayConfig(next);
-        setSnapshot({ ...snapshot, config: result.config, running: result.running, addr: result.addr });
+        // `snapshot.namespaces` 是**实际可用**集合（已启用 ∩ 有账号），勾选状态和模型预览都吃它；
+        // 保存响应只带 config（原始已启用集，可能含无账号命名空间）⇒ 这里按账号数再收一次，
+        // 否则保存后勾选/模型清单会与保存前不一致（本次豆包命名空间验收时实际踩到）。
+        const usableAfterSave = result.config.namespaces.filter(
+          (id) => (accountCounts[id] ?? 1) > 0,
+        );
+        const namespacesChanged =
+          JSON.stringify(usableAfterSave) !== JSON.stringify(snapshot.namespaces);
+        setSnapshot({
+          ...snapshot,
+          config: result.config,
+          namespaces: usableAfterSave,
+          running: result.running,
+          addr: result.addr,
+        });
         setPortDraft(String(result.config.port));
+        if (namespacesChanged) {
+          try {
+            setModels(await api.getUnifiedGatewayModels());
+          } catch {
+            // 配置已保存，模型预览失败不该把这次保存报成失败；下次 load 会重取。
+          }
+        }
       } catch (error) {
         toast.error(t("unifiedGateway.saveFailed"), { description: String(error) });
         // 失败 ⇒ 回滚显示值（不留下「看起来改了」的假象）
@@ -428,14 +481,24 @@ export function UnifiedGatewayView({
         setSaving(false);
       }
     },
-    [snapshot, t],
+    [snapshot, t, accountCounts],
   );
 
   const enabledIds = snapshot?.namespaces ?? [];
   const allIds = snapshot?.allNamespaces ?? NAMESPACE_META.map((item) => item.id);
   const visibleIds = useMemo(
-    () => (showMore ? allIds : allIds.filter((id) => metaOf(id).defaultOn)),
-    [allIds, showMore],
+    () =>
+      showMore
+        ? allIds
+        : allIds.filter(
+            (id) =>
+              metaOf(id).defaultOn
+              /* 外部平台不藏进「显示更多程序线」：它不是遗留程序线，而是新增的一类入口。
+                 后端仍保持 default_on=false（不静默启用），只是导航上要看得见。 */
+              || metaOf(id).platform === "豆包"
+              || enabledIds.includes(id),
+          ),
+    [allIds, enabledIds, showMore],
   );
   const platforms = useMemo(() => platformOrder(visibleIds), [visibleIds]);
   const activeKeyCount = keys.filter((key) => !key.revoked).length;
@@ -465,10 +528,10 @@ export function UnifiedGatewayView({
       ? `curl ${rootUrl}/v1/messages \\
   -H "x-api-key: $BUDDY_SWITCH_KEY" \\
   -H "anthropic-version: 2023-06-01" \\
-  -d '{"model":"${SAMPLE_MODEL}","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}'`
+  -d '{"model":"${sampleModelValue}","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}'`
       : `curl ${rootUrl}/v1/chat/completions \\
   -H "Authorization: Bearer $BUDDY_SWITCH_KEY" \\
-  -d '{"model":"${SAMPLE_MODEL}","messages":[{"role":"user","content":"hi"}]}'`;
+  -d '{"model":"${sampleModelValue}","messages":[{"role":"user","content":"hi"}]}'`;
 
   /** 勾选 / 取消一个命名空间。★ 守卫：**至少保留一个**（取消最后一条时给 toast 并还原）。 */
   function toggleNamespace(id: string, next: boolean) {
@@ -477,10 +540,21 @@ export function UnifiedGatewayView({
       toast.error(t("unifiedGateway.keepOne"));
       return;
     }
-    const nextIds = next
-      ? allIds.filter((item) => item === id || enabledIds.includes(item))
-      : enabledIds.filter((item) => item !== id);
-    void save({ namespaces: nextIds });
+    // 只允许启用**有账号**的命名空间（无账号的勾上也不会出现在清单里，等于假开关）。
+    // ⚠️ 但**不能**把无账号的旧条目从配置里删掉：`snapshot.config.namespaces` 是文件里的原始
+    //    启用记录，导入账号后它会自动重新可见。故这里只对「有账号的可见集」做增删，
+    //    再把其余（无账号的）原始条目原样接回去。
+    const usableNext = (
+      next
+        ? allIds.filter((item) => item === id || enabledIds.includes(item))
+        : enabledIds.filter((item) => item !== id)
+    ).filter(hasAccounts);
+    if (usableNext.length === 0) {
+      toast.error(t("unifiedGateway.keepOne"));
+      return;
+    }
+    const dormant = snapshot.config.namespaces.filter((item) => !hasAccounts(item));
+    void save({ namespaces: [...usableNext, ...dormant] });
   }
 
   function commitPort() {
@@ -767,7 +841,7 @@ export function UnifiedGatewayView({
             {t("unifiedGateway.guideBase", { openai: baseUrl, anthropic: rootUrl })}
           </p>
           <p className="mt-1.5 text-[11.5px] leading-5 text-muted-foreground">
-            {t("unifiedGateway.guideModels", { sample: SAMPLE_MODEL })}
+            {t("unifiedGateway.guideModels", { sample: sampleModelValue })}
           </p>
           <p className="mt-1.5 text-[11.5px] leading-5 text-muted-foreground">
             {t("unifiedGateway.guideResponses")}
@@ -803,18 +877,28 @@ export function UnifiedGatewayView({
                     .map((id) => {
                       const meta = metaOf(id);
                       const checked = enabledIds.includes(id);
+                      const accounts = accountCounts[id];
+                      const noAccount = accounts === 0;
                       return (
                         <label
                           key={id}
-                          className="flex cursor-pointer items-center gap-2 text-xs"
-                          title={meta.client}
+                          className={cn(
+                            "flex items-center gap-2 text-xs",
+                            noAccount ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+                          )}
+                          title={noAccount ? t("unifiedGateway.nsNoAccount") : meta.client}
                         >
                           <Checkbox
                             checked={checked}
-                            disabled={saving}
+                            disabled={saving || noAccount}
                             onCheckedChange={(next) => toggleNamespace(id, next === true)}
                           />
                           <code className="font-mono text-[11.5px]">{id}</code>
+                          {noAccount && (
+                            <Badge variant="outline" className="rounded-md whitespace-nowrap text-[10px]">
+                              {t("unifiedGateway.nsNoAccountBadge")}
+                            </Badge>
+                          )}
                           {/* 停用的命名空间在密钥表里被标红 —— 这里不给额外徽标，避免两处重复提示 */}
                         </label>
                       );
@@ -1088,12 +1172,19 @@ export function UnifiedGatewayView({
                         <span className="flex flex-wrap gap-1">
                           {key.namespaces.map((id) => {
                             const off = !enabledIds.includes(id);
+                            const noAccount = accountCounts[id] === 0;
                             return (
                               <Badge
                                 key={id}
-                                variant={off ? "destructive" : "secondary"}
+                                variant={off || noAccount ? "destructive" : "secondary"}
                                 className="rounded-md whitespace-nowrap"
-                                title={off ? t("unifiedGateway.nsOff") : undefined}
+                                title={
+                                  noAccount
+                                    ? t("unifiedGateway.nsNoAccount")
+                                    : off
+                                      ? t("unifiedGateway.nsOff")
+                                      : undefined
+                                }
                               >
                                 {id}
                               </Badge>
@@ -1160,13 +1251,23 @@ export function UnifiedGatewayView({
                             </Button>
                           </span>
                         ) : (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => void runKeyAction("revoke", key.id)}
-                          >
-                            {t("unifiedGateway.revoke")}
-                          </Button>
+                          <span className="flex items-center gap-1">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              data-act="gw-key-edit-namespaces"
+                              onClick={() => setAuthTarget(key)}
+                            >
+                              {t("unifiedGateway.editNamespaces")}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => void runKeyAction("revoke", key.id)}
+                            >
+                              {t("unifiedGateway.revoke")}
+                            </Button>
+                          </span>
                         )}
                       </td>
                     </tr>
@@ -1296,6 +1397,12 @@ export function UnifiedGatewayView({
                               {pool.disabled > 0 && (
                                 <span>{t("unifiedGateway.pool.disabled", { count: pool.disabled })}</span>
                               )}
+                              {/* 凭据失效（issue #297）：与「已禁用」分开点名 —— 处置是重新登录。 */}
+                              {(pool.needs_relogin ?? 0) > 0 && (
+                                <span className="text-destructive">
+                                  {t("unifiedGateway.pool.needsRelogin", { count: pool.needs_relogin ?? 0 })}
+                                </span>
+                              )}
                               {(pool.expired ?? 0) > 0 && (
                                 <span>{t("unifiedGateway.pool.expired", { count: pool.expired ?? 0 })}</span>
                               )}
@@ -1393,7 +1500,23 @@ export function UnifiedGatewayView({
         open={createOpen}
         onOpenChange={setCreateOpen}
         namespaces={allIds}
+        hasAccounts={hasAccounts}
         onConfirm={onCreateKey}
+      />
+
+      <KeyNamespacesDialog
+        open={authTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setAuthTarget(null);
+        }}
+        namespaces={allIds}
+        hasAccounts={hasAccounts}
+        initialNamespaces={authTarget?.namespaces ?? []}
+        initialBiz={authTarget?.bizNamespace ?? null}
+        onConfirm={(namespaces, biz) => {
+          if (!authTarget) return Promise.resolve();
+          return onSaveAuthorization(authTarget, namespaces, biz);
+        }}
       />
 
       {/* 创建后的二选一面板（2026-11-04）——与另三条产品线同一形态：
@@ -1479,11 +1602,14 @@ function CreateKeyDialog({
   open,
   onOpenChange,
   namespaces,
+  hasAccounts,
   onConfirm,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   namespaces: readonly string[];
+  /** 该命名空间此刻有没有账号（无账号的不可授权 —— 勾上也不会出现在清单里）。 */
+  hasAccounts: (id: string) => boolean;
   onConfirm: (
     name: string,
     namespaces: string[],
@@ -1565,19 +1691,46 @@ function CreateKeyDialog({
                   <div className="grid grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-x-4 gap-y-1.5">
                     {namespaces
                       .filter((id) => metaOf(id).platform === platform)
-                      .map((id) => (
-                        <label
-                          key={id}
-                          className="flex cursor-pointer items-center gap-2 text-xs"
-                          title={metaOf(id).client}
-                        >
-                          <Checkbox
-                            checked={selected.includes(id)}
-                            onCheckedChange={(next) => toggleNamespace(id, next === true)}
-                          />
-                          <code className="font-mono text-[11.5px]">{id}</code>
-                        </label>
-                      ))}
+                      .map((id) => {
+                        const blocked = !hasAccounts(id);
+                        // 无账号但**已勾选**（编辑存量授权时会出现）：保持勾选 + 禁用 —— 授权不该被
+                        // 一次「保存」顺手抹掉，导入账号后自动恢复。无账号且未勾选：同样禁用
+                        // （勾了也不进清单，等于假开关）。
+                        const retained = blocked && selected.includes(id);
+                        return (
+                          <label
+                            key={id}
+                            className={cn(
+                              "flex items-center gap-2 text-xs",
+                              blocked ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+                            )}
+                            title={
+                              retained
+                                ? t("unifiedGateway.nsNoAccountRetained")
+                                : blocked
+                                  ? t("unifiedGateway.nsNoAccount")
+                                  : metaOf(id).client
+                            }
+                          >
+                            <Checkbox
+                              checked={selected.includes(id)}
+                              disabled={blocked}
+                              onCheckedChange={(next) => toggleNamespace(id, next === true)}
+                            />
+                            <code className="font-mono text-[11.5px]">{id}</code>
+                            {blocked && (
+                              <Badge
+                                variant="outline"
+                                className="rounded-md whitespace-nowrap text-[10px]"
+                              >
+                                {retained
+                                  ? t("unifiedGateway.nsNoAccountRetainedBadge")
+                                  : t("unifiedGateway.nsNoAccountBadge")}
+                              </Badge>
+                            )}
+                          </label>
+                        );
+                      })}
                   </div>
                 </div>
               ))}
@@ -1635,6 +1788,169 @@ function CreateKeyDialog({
           <Button onClick={() => void submit()} disabled={busy || selected.length === 0}>
             {busy && <Loader2 className="animate-spin" />}
             {t("unifiedGateway.create")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** 编辑某把统一 Key 的命名空间授权（与创建同一套多选 + 业务转发约束）。 */
+function KeyNamespacesDialog({
+  open,
+  onOpenChange,
+  namespaces,
+  hasAccounts,
+  initialNamespaces,
+  initialBiz,
+  onConfirm,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  namespaces: readonly string[];
+  hasAccounts: (id: string) => boolean;
+  initialNamespaces: readonly string[];
+  initialBiz: string | null;
+  onConfirm: (namespaces: string[], bizNamespace: string | null) => Promise<void>;
+}) {
+  const t = useT();
+  const [selected, setSelected] = useState<string[]>([]);
+  const [biz, setBiz] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  // ★ 每次打开都按「当前这把 Key 的授权」重置 —— 上一次编辑的残留会让「保存」意外扩权。
+  //   无账号的旧授权**照原样勾上并禁用**：它此刻不生效（不进清单、路由不过去），但授权本身
+  //   不该被一次「顺手保存」悄悄抹掉 —— 导入账号后要能自动恢复。只丢**不在册**的 id：
+  //   后端 `validate_authorization` 对「不在册」一律拒绝，带着它连保存都过不去。
+  // ⚠️ `namespaces` 每次渲染都可能是新数组（父层 `?? []`）⇒ 用**内容签名**进依赖，
+  //    否则父层一次无关重渲染就会把用户正在改的勾选重置掉。
+  const knownIdsKey = namespaces.join("|");
+  useEffect(() => {
+    if (!open) return;
+    const knownIds = knownIdsKey ? knownIdsKey.split("|") : [];
+    const known = retainedAuthorizations(initialNamespaces, knownIds);
+    setSelected(known);
+    setBiz(initialBiz && known.includes(initialBiz) ? initialBiz : null);
+  }, [open, initialNamespaces, initialBiz, knownIdsKey]);
+
+  const bizOptions = selected.filter((id) => metaOf(id).platform === "WorkBuddy");
+
+  function toggleNamespace(id: string, next: boolean) {
+    const updated = next ? [...selected, id] : selected.filter((item) => item !== id);
+    setSelected(updated);
+    if (biz && !updated.includes(biz)) setBiz(null);
+  }
+
+  async function submit() {
+    if (selected.length === 0) return;
+    setBusy(true);
+    try {
+      await onConfirm(selected, biz);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{t("unifiedGateway.editNamespacesTitle")}</DialogTitle>
+          <DialogDescription>{t("unifiedGateway.editNamespacesHint")}</DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <Label>{t("unifiedGateway.authorize")}</Label>
+            <div className="space-y-3">
+              {platformOrder(namespaces).map((platform) => (
+                <div key={platform}>
+                  <div className="mb-1.5 text-[11px] font-semibold text-muted-foreground">
+                    {platform}
+                  </div>
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-x-4 gap-y-1.5">
+                    {namespaces
+                      .filter((id) => metaOf(id).platform === platform)
+                      .map((id) => {
+                        const blocked = !hasAccounts(id);
+                        // 无账号但**已勾选**（编辑存量授权时会出现）：保持勾选 + 禁用 —— 授权不该被
+                        // 一次「保存」顺手抹掉，导入账号后自动恢复。无账号且未勾选：同样禁用
+                        // （勾了也不进清单，等于假开关）。
+                        const retained = blocked && selected.includes(id);
+                        return (
+                          <label
+                            key={id}
+                            className={cn(
+                              "flex items-center gap-2 text-xs",
+                              blocked ? "cursor-not-allowed opacity-60" : "cursor-pointer",
+                            )}
+                            title={
+                              retained
+                                ? t("unifiedGateway.nsNoAccountRetained")
+                                : blocked
+                                  ? t("unifiedGateway.nsNoAccount")
+                                  : metaOf(id).client
+                            }
+                          >
+                            <Checkbox
+                              checked={selected.includes(id)}
+                              disabled={blocked}
+                              onCheckedChange={(next) => toggleNamespace(id, next === true)}
+                            />
+                            <code className="font-mono text-[11.5px]">{id}</code>
+                            {blocked && (
+                              <Badge
+                                variant="outline"
+                                className="rounded-md whitespace-nowrap text-[10px]"
+                              >
+                                {retained
+                                  ? t("unifiedGateway.nsNoAccountRetainedBadge")
+                                  : t("unifiedGateway.nsNoAccountBadge")}
+                              </Badge>
+                            )}
+                          </label>
+                        );
+                      })}
+                  </div>
+                </div>
+              ))}
+            </div>
+            {selected.length === 0 && (
+              <p className="text-[11.5px] text-muted-foreground">
+                {t("unifiedGateway.authorizeRequired")}
+              </p>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="unified-key-auth-biz">{t("unifiedGateway.bizTitle")}</Label>
+            <Select
+              value={biz ?? "__none__"}
+              onValueChange={(value) => setBiz(value === "__none__" ? null : value)}
+            >
+              <SelectTrigger id="unified-key-auth-biz" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__none__">{t("unifiedGateway.bizNone")}</SelectItem>
+                {bizOptions.map((id) => (
+                  <SelectItem key={id} value={id}>
+                    {id}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="text-[11.5px] text-muted-foreground">{t("unifiedGateway.bizHint")}</p>
+          </div>
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
+            {t("unifiedGateway.cancel")}
+          </Button>
+          <Button onClick={() => void submit()} disabled={busy || selected.length === 0}>
+            {busy && <Loader2 className="animate-spin" />}
+            {t("unifiedGateway.save")}
           </Button>
         </DialogFooter>
       </DialogContent>

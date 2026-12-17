@@ -1356,10 +1356,19 @@ async fn relay_once(
                 } else if preferred_uid.as_deref() == Some(uid.as_str()) {
                     "kept_session_account"
                 } else if preferred_uid.is_some() {
-                    sticky_reason
-                        .as_deref()
-                        .filter(|reason| *reason != "usable")
-                        .unwrap_or("session_sticky_not_selected")
+                    let sticky = sticky_reason.as_deref();
+                    if sticky == Some("usable")
+                        && matches!(diag_strategy.as_ref(), Some(AccountStrategy::Current))
+                    {
+                        // ★ issue #286 S2：粘性号**可用**却没被选中 —— Soft 偏好
+                        //   （`pick_account_sticky`）里唯一能走到这儿的路径就是
+                        //   「另一个可用号显著更临期」，让路给六因子权重。
+                        "session_sticky_overridden_by_expiry"
+                    } else {
+                        sticky
+                            .filter(|reason| *reason != "usable")
+                            .unwrap_or("session_sticky_not_selected")
+                    }
                 } else {
                     "no_session_binding"
                 };
@@ -1541,6 +1550,45 @@ async fn relay_once(
                 status,
                 message,
             } => {
+                // ★★ **本地失败**（`UpstreamErrorKind::Local`，`status` 恒为 0）：
+                //   请求一个字节都没发出去 —— UA / 客户端身份解析失败、`client_for_account`
+                //   构造失败、调用方取消。这不是上游的错误，也不属于任何一个账号。
+                //
+                //   为什么必须在这里**早退**（而不是交给 `classify_event`）：
+                //   `classify_event` 只看得到 `status + body`，`status == 0` 与真正的
+                //   传输层失败（连接复位 / DNS / TLS）无法区分（PR #285 把 0 归为
+                //   `Server`，这是对的）。若把本地失败也按 `Server` 处置，一次「本机代理
+                //   配错了」会把池里的号**逐个送进熔断**，界面表现为「所有账号都被冷却、
+                //   上游全挂」—— 排查方向被彻底带偏。
+                //
+                //   处置：不冷却、不计失败、不解绑粘性、不换号（换号救不了本机配置），
+                //   直接按网关自身故障返回；`event: None` 保证也不触发模型降级。
+                if matches!(
+                    kind,
+                    buddy_switch_core::modules::upstream::UpstreamErrorKind::Local
+                ) {
+                    attempts.push(UpstreamAttempt {
+                        account: account_name.clone(),
+                        uid: uid.clone(),
+                        status,
+                        reason: "本地失败（请求未发出），不计入账号".to_string(),
+                    });
+                    return Err(RelayFailure {
+                        error: GatewayError::Upstream {
+                            kind,
+                            status,
+                            message: message.clone(),
+                            attempts: attempts.clone(),
+                        },
+                        account: account_name,
+                        uid,
+                        upstream_message: message,
+                        sanitized: request.sanitized,
+                        event: None,
+                        fallback: None,
+                    });
+                }
+
                 // ★ 传输层超时**不经过** `classify_event`（它只看得见 status + body，
                 //   而超时的 status 是 0、body 是描述文案）。用 `kind` 直判：
                 //   `UpstreamErrorKind::Timeout` 由 `reqwest::Error::is_timeout()` 产出。
@@ -1682,7 +1730,12 @@ async fn relay_once(
 
                 last = Some(RelayFailure {
                     error: GatewayError::Upstream {
-                        kind,
+                        // ★ issue #297：对外类别必须走 `upstream_kind_of`，不能直接用
+                        //   `classify_upstream_error` 的原始 `kind`（401/403 会落成
+                        //   `Client` ⇒ 对外 400 `client` ⇒ 客户端判为「不可重试」，
+                        //   整轮会话直接中断）。同文件「200 但首帧即错误」的分支
+                        //   早就用的是映射后的类别，这里对齐，消除两条出口的漂移。
+                        kind: upstream_kind_of(&event),
                         status,
                         message: message.clone(),
                         attempts: attempts.clone(),
@@ -2266,14 +2319,17 @@ async fn select_account(
     //                 「会话级粘性」的账号级版本，再叠一层只会让换号多绕一步）；
     // - `Current`   ⇒ 加权选号 + 粘性（粘性是自动择优的子优化）。
     let strategy = state.strategy_for(region).await;
-    let (mode, preferred) = match &strategy {
+    // `soft` = 这个偏好来自**会话粘性**（优化），不是用户显式「指定账号」（约束的软版本）。
+    // 两者判据不同（issue #286 S2）：粘性必须能被「显著更临期」的候选打破 —— 否则
+    // 六因子权重（含 `expiry_urgency_weight`）一辈子不参与，临期额度会放到过期。
+    let (mode, preferred, soft) = match &strategy {
         AccountStrategy::Pinned { account_id } if !account_id.is_empty() => {
-            (PickMode::Weighted, Some(account_id.as_str()))
+            (PickMode::Weighted, Some(account_id.as_str()), false)
         }
-        AccountStrategy::MaxCredits => (PickMode::MaxCredits, None),
-        AccountStrategy::Random => (PickMode::Random, None),
-        AccountStrategy::Sequential => (PickMode::Sequential, None),
-        _ => (PickMode::Weighted, sticky_uid),
+        AccountStrategy::MaxCredits => (PickMode::MaxCredits, None, false),
+        AccountStrategy::Random => (PickMode::Random, None, false),
+        AccountStrategy::Sequential => (PickMode::Sequential, None, false),
+        _ => (PickMode::Weighted, sticky_uid, sticky_uid.is_some()),
     };
 
     // 账号删除后池条目仍在（`sync_accounts` 增量 upsert），而 `find_account_for`
@@ -2308,17 +2364,35 @@ async fn select_account(
                     .wrapping_add(0x9E37_79B9_7F4A_7C15);
                 // 偏好不可用时由 `pick_with_preference` 自行回落到自动择优；
                 // 排除项由池自己持有（`sync_exclusions`），无需在这里传。
-                pool.pick_account(
-                    now_ms,
-                    Some(realm),
-                    model,
-                    &skipped,
-                    mode,
-                    seed,
-                    preferred,
-                    allowed,
-                    owner,
-                )
+                //
+                // ★ issue #286 S2：粘性走 `pick_account_sticky`（软偏好）—— 另一个可用号
+                //   显著更临期时放弃粘性，让六因子权重（含到期紧迫度）真正参与；
+                //   显式「指定账号」仍走硬偏好，不被任何权重推翻。
+                if soft {
+                    pool.pick_account_sticky(
+                        now_ms,
+                        Some(realm),
+                        model,
+                        &skipped,
+                        mode,
+                        seed,
+                        preferred,
+                        allowed,
+                        owner,
+                    )
+                } else {
+                    pool.pick_account(
+                        now_ms,
+                        Some(realm),
+                        model,
+                        &skipped,
+                        mode,
+                        seed,
+                        preferred,
+                        allowed,
+                        owner,
+                    )
+                }
             };
             let Some(uid) = picked_uid else { break };
             if let Some(account_value) = account::find_account_for(region, &uid) {
@@ -2394,6 +2468,7 @@ fn no_credential_cause_of(summary: &PoolSummary) -> NoCredentialCause {
             excluded: summary.excluded,
             in_flight_full: summary.in_flight_full,
             model_cooling: summary.model_cooling,
+            needs_relogin: summary.needs_relogin,
         }
     }
 }
@@ -2454,6 +2529,7 @@ fn scope_empty_cause(pool_total: usize, scoped: &PoolSummary) -> NoCredentialCau
         excluded: scoped.excluded,
         in_flight_full: scoped.in_flight_full,
         model_cooling: scoped.model_cooling,
+        needs_relogin: scoped.needs_relogin,
     }
 }
 
@@ -2903,6 +2979,7 @@ mod tests {
                 zero_credits: 0,
                 in_flight_full: 0,
                 model_cooling: 0,
+                needs_relogin: 0,
             },
             "有号但全不可用 ⇒ 必须带上分类计数，不能退化成「未登录」"
         );
@@ -3007,6 +3084,7 @@ mod tests {
                     excluded: 0,
                     in_flight_full: 0,
                     model_cooling: 0,
+                    needs_relogin: 0,
                 },
                 "白名单生效时必须报名单口径，不能把全池 12 个号摆给用户"
             ),
@@ -3195,6 +3273,38 @@ mod tests {
     // （判据与自动选号同源，不再有第二套）。对应性质现在由 `pool/pick.rs` 的
     // `pick_with_preference` 系列用例与 `pool::tests::pick_account_honours_preferred_uid_and_falls_back`
     // 守住；Trae 侧另有 `trae::pool::preferred_uid_falls_back_when_unusable` 做行为级印证。
+
+    /// ★ issue #297：上游 401/403 的**对外类别**必须是 401 `session_dead`。
+    ///
+    /// 改造前失败对象直接塞 `classify_upstream_error` 的原始 `kind`
+    /// （`AuthRejected` 归在 `Client`）⇒ 对外 400 `client` ⇒ 客户端判为「不可重试」，
+    /// 整轮会话直接中断；同一文件「200 但首帧即错误」的分支早就用了映射后的类别，
+    /// 两条出口漂移。本用例钉住映射本身，防止再漂回去。
+    #[test]
+    fn upstream_auth_rejection_maps_to_401_not_400() {
+        use crate::pool::UpstreamEvent;
+        let error = GatewayError::Upstream {
+            kind: upstream_kind_of(&UpstreamEvent::AuthRejected),
+            status: 401,
+            message: "unauthorized".to_string(),
+            attempts: Vec::new(),
+        };
+        assert_eq!(
+            error.status(),
+            401,
+            "401/403 必须回 401（凭据不可用），不能回 400（不可重试的客户端错误）"
+        );
+        assert_eq!(error.type_name(), "session_dead");
+
+        // 阳性对照：真正的参数错误仍是 400 —— 别把「不可重试」一起改掉。
+        let bad_request = GatewayError::Upstream {
+            kind: upstream_kind_of(&UpstreamEvent::Client),
+            status: 400,
+            message: "bad request".to_string(),
+            attempts: Vec::new(),
+        };
+        assert_eq!(bad_request.status(), 400);
+    }
 
     /// 认证拒绝、封禁、限流和额度不足都必须停止当前请求，不能转交给另一个账号。
     #[test]
